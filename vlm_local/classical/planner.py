@@ -184,6 +184,20 @@ class EpisodeController:
 
     # ------------------------------------------------------------------ low-level primitives
 
+    def _bolt_transit_motion(self, motion: Iterator[StepCommand]) -> Iterator[StepCommand]:
+        if self.motion_phase != "transit":
+            yield from motion
+            return
+        yield from self._motion_in_phase(motion, "bolt_transit")
+
+    def _motion_in_phase(self, motion: Iterator[StepCommand], phase: str) -> Iterator[StepCommand]:
+        previous = self.motion_phase
+        self.motion_phase = phase
+        try:
+            yield from motion
+        finally:
+            self.motion_phase = previous
+
     def _emit_toward(
         self,
         q_goal: np.ndarray,
@@ -430,7 +444,10 @@ class EpisodeController:
         # 2. Move to hover above part (no need to run vision during transit before arrival)
         hover_pos = np.array([grasp_pos[0], grasp_pos[1], hover_z], dtype=np.float64)
         q_hover = self.ik.solve(hover_pos, grasp_rot, self.q_target).q
-        yield from self._move_joint(q_hover, g_open, settle=2, want_vision=False)
+        hover_motion = self._move_joint(q_hover, g_open, settle=2, want_vision=False)
+        if goal.seat_id == "bore_m16":
+            hover_motion = self._bolt_transit_motion(hover_motion)
+        yield from hover_motion
         yield self._emit_hold(g_open, want_vision=True)
 
         # 3. Collect 1 clean close-range frame at hover (arm settled; avoids redundant identical renders)
@@ -513,7 +530,12 @@ class EpisodeController:
         cur_p, _ = fk_pose(self.q_target)
         if float(np.linalg.norm(grasp_pos[:2] - cur_p[:2])) > 0.004:
             hover_pos = np.array([grasp_pos[0], grasp_pos[1], hover_z], dtype=np.float64)
-            yield from self._move_cartesian(hover_pos, grasp_rot, g_open, pos_speed=0.020, settle=2, want_vision=False)
+            realign_motion = self._move_cartesian(
+                hover_pos, grasp_rot, g_open, pos_speed=0.020, settle=2, want_vision=False
+            )
+            if goal.seat_id == "bore_m16":
+                realign_motion = self._bolt_transit_motion(realign_motion)
+            yield from realign_motion
 
         # 4. Descend vertically to grasp_pos, with a single midpoint nudge check before gripper occlusion
         self.motion_phase = "contact"
@@ -808,12 +830,17 @@ class EpisodeController:
         yield from self._ensure_safe_height(0.24, grip_open)
         q_pre = self.ik.solve(p_site_pre, rot_grasp, self.q_target).q
         yield from self._move_joint(q_pre, grip_open, settle=3)
-        yield from self._move_cartesian(p_site_grasp, rot_grasp, grip_open, pos_speed=0.012, settle=3)
+        yield from self._motion_in_phase(
+            self._move_cartesian(p_site_grasp, rot_grasp, grip_open, pos_speed=0.012, settle=3),
+            "unlean_approach",
+        )
         yield from self._grip_hold(0.0, steps=14, early_stop=True)
 
         # Pull back from fixture wall and lift
         p_pull = p_site_grasp - 0.070 * z_site + np.array([0.0, 0.0, 0.095], dtype=np.float64)
-        yield from self._move_cartesian(p_pull, rot_grasp, 0.0, pos_speed=0.018, settle=1)
+        yield from self._bolt_transit_motion(
+            self._move_cartesian(p_pull, rot_grasp, 0.0, pos_speed=0.018, settle=1)
+        )
 
         if self.proprio["gripper"] < EMPTY_GRIPPER_THRESH:
             # Missed leaning grasp; open and back away so we can re-observe (or bolt already toppled!)
@@ -946,7 +973,7 @@ class EpisodeController:
         for attempt in range(3):
             self.tracker.reset_part()
             if attempt > 0:
-                yield from self._move_to_vantage(grip=0.55)
+                yield from self._bolt_transit_motion(self._move_to_vantage(grip=0.55))
             yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=3)
             if self.tracker.filtered_part() is None:
                 yield from self._move_to_vantage(grip=0.55)
@@ -1054,7 +1081,7 @@ class EpisodeController:
                 yield from self._move_joint(q_mid, 0.0, settle=0)
 
             self.motion_phase = "transit"
-            yield from self._move_joint(q_transit, 0.0, settle=2)
+            yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
             self.motion_phase = "contact"
             yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
 
@@ -1067,7 +1094,7 @@ class EpisodeController:
             yield from self._move_cartesian(s_transit, rot_insert, 0.65, pos_speed=0.025, settle=1, wrist_up=True)
 
             # Move to clear vantage (which captures 1 fresh unobstructed vision frame) and verify bolt is seated
-            yield from self._move_to_vantage(grip=0.65)
+            yield from self._bolt_transit_motion(self._move_to_vantage(grip=0.65))
             still_out = self._select(goal, min_confidence=0.60, ignore_seated=True)
             if still_out is not None and float(still_out.position[1]) < 0.05:
                 # Target small bolt fell back onto the -y table -> retry!

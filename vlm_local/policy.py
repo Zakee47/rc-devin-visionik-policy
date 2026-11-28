@@ -15,33 +15,67 @@ from typing import Any
 import numpy as np
 
 from .classical import vision as V
-from .classical.kinematics import NUM_JOINTS, SAFE_STEP_LIMIT, govern_tool0_speed
+from .classical.kinematics import (
+    NUM_JOINTS,
+    SAFE_STEP_LIMIT,
+    SAFETY_BOX_MARGIN_M,
+    govern_tool0_speed,
+    safety_plane_margins,
+)
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, validate_and_ground
 
 TRACKING_ERROR_LIMIT_RAD = 0.03
+UNLEAN_APPROACH_TRACKING_LIMIT_RAD = 0.10
+BOLT_TRANSIT_TRACKING_LIMIT_RAD = 0.12
 TRANSIT_SPEED_LIMIT_M_S = 0.50
 CONTACT_SPEED_LIMIT_M_S = 0.25
 
 
 def speed_limit_for_phase(phase: str) -> float:
-    return CONTACT_SPEED_LIMIT_M_S if phase == "contact" else TRANSIT_SPEED_LIMIT_M_S
+    if phase == "contact":
+        return CONTACT_SPEED_LIMIT_M_S
+    return TRANSIT_SPEED_LIMIT_M_S
 
 
-def limit_tracking_target(q_target, q_measured):
+def limit_tracking_target(q_target, q_measured, bound=TRACKING_ERROR_LIMIT_RAD):
     q_target = np.asarray(q_target, dtype=np.float64)
     q_measured = np.asarray(q_measured, dtype=np.float64)
-    bound = TRACKING_ERROR_LIMIT_RAD - 1e-9
+    bound -= 1e-9
     return q_measured + np.clip(
         q_target - q_measured, -bound, bound
     )
 
 
-def tracking_limited_delta(q_target, dq, q_measured):
+def tracking_limited_delta(q_target, dq, q_measured, phase="transit"):
     q_target = np.asarray(q_target, dtype=np.float64)
     dq = np.asarray(dq, dtype=np.float64)
-    return limit_tracking_target(q_target + dq, q_measured) - q_target
+    if phase == "unlean_approach":
+        bound = UNLEAN_APPROACH_TRACKING_LIMIT_RAD
+    elif phase == "bolt_transit":
+        bound = BOLT_TRANSIT_TRACKING_LIMIT_RAD
+    else:
+        bound = TRACKING_ERROR_LIMIT_RAD
+    return limit_tracking_target(q_target + dq, q_measured, bound) - q_target
+
+
+def workspace_guarded_delta(q_target: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    def inside(q: np.ndarray) -> bool:
+        return min(safety_plane_margins(q).values()) >= SAFETY_BOX_MARGIN_M
+
+    if inside(q_target + delta):
+        return delta
+    if not inside(q_target):
+        return np.zeros_like(delta)
+    lo, hi = 0.0, 1.0
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        if inside(q_target + mid * delta):
+            lo = mid
+        else:
+            hi = mid
+    return lo * delta
 
 
 class VLMPolicy:
@@ -72,7 +106,7 @@ class VLMPolicy:
 
     # --------------------------------------------------------------- act
     @staticmethod
-    def _action(dq, grip, q_ref=None, max_speed=TRANSIT_SPEED_LIMIT_M_S) -> dict[str, Any]:
+    def _action(dq, grip, q_ref=None, max_speed=TRANSIT_SPEED_LIMIT_M_S, *, qvel=None, q_target=None) -> dict[str, Any]:
         delta = np.array(
             [
                 max(
@@ -88,9 +122,11 @@ class VLMPolicy:
             ],
             dtype=np.float64,
         )
+        if q_target is not None:
+            delta = workspace_guarded_delta(q_target, delta)
         if q_ref is not None:
             delta, _ = govern_tool0_speed(
-                np.asarray(q_ref, dtype=np.float64), delta, max_speed=max_speed
+                np.asarray(q_ref, dtype=np.float64), delta, max_speed=max_speed, qvel=qvel
             )
         vals = [float(value) for value in delta]
         g = float(grip) if math.isfinite(float(grip)) else 0.8
@@ -126,12 +162,14 @@ class VLMPolicy:
         q_measured = np.asarray(proprio.get("joint_pos", q_ref), dtype=np.float64).reshape(-1)
         if q_measured.size != NUM_JOINTS or not np.all(np.isfinite(q_measured)):
             q_measured = q_ref.copy()
-        phase = self._ctrl.motion_phase
+        qvel = np.asarray(proprio.get("joint_vel"), dtype=np.float64).reshape(-1)
+        if qvel.size != NUM_JOINTS or not np.all(np.isfinite(qvel)):
+            qvel = None
         dq, grip = self._ctrl.step(obs, scene)
-        dq = tracking_limited_delta(q_ref, dq, q_measured)
         phase = self._ctrl.motion_phase
+        dq = tracking_limited_delta(q_ref, dq, q_measured, phase)
         max_speed = speed_limit_for_phase(phase)
-        action = self._action(dq, grip, q_measured, max_speed)
+        action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref)
         self._ctrl.q_target = q_ref + np.asarray(action["values"], dtype=np.float64)
         self._last = ((ep, step), action)
         return action

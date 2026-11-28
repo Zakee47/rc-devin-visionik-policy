@@ -362,14 +362,25 @@ def tool0_speed_m_s(q: np.ndarray, dq: np.ndarray) -> float:
 
 
 def govern_tool0_speed(
-    q: np.ndarray, dq: np.ndarray, max_speed: float = TOOL0_SPEED_LIMIT_M_S
+    q: np.ndarray, dq: np.ndarray, max_speed: float = TOOL0_SPEED_LIMIT_M_S, *,
+    qvel: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Scale the whole arm delta to the tool0 speed cap; return (delta, unscaled predicted speed)."""
-    delta = np.asarray(dq, dtype=np.float64).copy()
-    speed = tool0_speed_m_s(q, delta)
-    if speed > max_speed:
-        delta *= max_speed / speed
-    return delta, speed
+    """Return (scaled delta, unscaled speed) for J(q) times measured plus commanded velocity."""
+    delta = np.asarray(dq, dtype=np.float64)
+    jacobian = tool0_jacobian(q)
+    command = jacobian @ (delta / CONTROL_PERIOD_S)
+    measured = np.zeros_like(command) if qvel is None else jacobian @ qvel
+    speed = float(np.linalg.norm(measured + command))
+    if speed <= max_speed:
+        return delta.copy(), speed
+    command_sq = float(command @ command)
+    if command_sq == 0.0:
+        return delta.copy(), speed
+    nearest = -float(measured @ command) / command_sq
+    residual = measured + nearest * command
+    slack = max_speed ** 2 - float(residual @ residual)
+    scale = nearest + math.sqrt(slack / command_sq) if slack >= 0.0 else nearest
+    return np.clip(scale, 0.0, 1.0) * delta, speed
 
 
 def safety_plane_margins(q: np.ndarray, fk: FKResult | None = None) -> dict[str, float]:
