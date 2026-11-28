@@ -28,6 +28,7 @@ from .kinematics import (
     PAD_TIP_NUT_FLAT,
     PAD_TIP_WASHER,
     SAFE_STEP_LIMIT,
+    UNLEAN_APPROACH_J3_MIN,
     BoundedDampedIK,
     closest_hex_yaw,
     compute_safe_delta,
@@ -51,6 +52,7 @@ from .scene_interface import (
     PartEstimate,
     SceneEstimate,
     TemporalSceneFilter,
+    has_trusted_identity,
     is_part_in_seat,
     parse_task_goals,
     select_target_part,
@@ -64,6 +66,22 @@ WRIST_HOVER_HEIGHT_M = 0.100
 # Measured Robotiq 2F-140 empty-closed proprio reading is ~0.073; held parts read higher:
 #   M16 bolt (16mm) ~ 0.22, M30 bolt (30mm) ~ 0.32, M30 nut flat (46mm) ~ 0.42, washer (62mm) ~ 0.53
 EMPTY_GRIPPER_THRESH = 0.135
+
+
+def _lost_bolt_hover_mask(prior: PartEstimate, hover: PartEstimate) -> bool:
+    if (os.environ.get("RC_HOVER_FIX") != "1"
+        or prior.kind != "bolt" or hover.kind != "bolt"
+        or prior.pose_hint != "lying" or hover.pose_hint != "lying"
+        or prior.raw_kind != hover.raw_kind or prior.confidence < 0.65):
+        return False
+    before = prior.extra.get("blob_pixel_areas")
+    after = hover.extra.get("blob_pixel_areas")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    sides = {"left", "right"}
+    if before.keys() != sides or after.keys() != sides:
+        return False
+    return any(4 * after[side] < 3 * before[side] for side in sides)
 
 
 def _lifted_part_height_change(
@@ -167,6 +185,8 @@ class EpisodeController:
             # Record any explicitly identified decoys on early unobstructed observations
             if self.step_idx <= 5:
                 for p in scene.parts:
+                    if any(has_trusted_identity(p, goal) for goal in self.goals):
+                        continue
                     if (p.role or "").lower() in ("decoy", "large_bolt", "bolt_m24") and p.confidence >= 0.50:
                         if not any(float(np.linalg.norm(p.position[:2] - d[:2])) < 0.04 for d in self._decoy_positions):
                             self._decoy_positions.append(p.position.copy())
@@ -194,7 +214,7 @@ class EpisodeController:
         previous = self.motion_phase
         self.motion_phase = phase
         try:
-            yield from motion
+            return (yield from motion)
         finally:
             self.motion_phase = previous
 
@@ -270,6 +290,8 @@ class EpisodeController:
             p_t = pos0 + t * (pos_goal - pos0)
             r_t = slerp_rot(rot0, rot_goal, t)
             q_t = self.ik.solve(p_t, r_t, q_prev, wrist_up=wrist_up).q
+            if self.motion_phase == "unlean_approach" and q_t[2] < UNLEAN_APPROACH_J3_MIN:
+                return False
             q_prev = q_t
             for _ in range(35):
                 if float(np.max(np.abs(q_t - self.q_target))) <= 2e-4:
@@ -462,7 +484,7 @@ class EpisodeController:
             if refined is None:
                 self._last_grasp_meta = {"target_rejected": True}
                 return
-        if refined is not None and refined.confidence >= 0.45:
+        if refined is not None and refined.confidence >= 0.45 and not _lost_bolt_hover_mask(part, refined):
             # Keep original estimate if hover view was degraded/occluded by the gripper itself
             if (
                 os.environ.get("RC_FIX_TARGET_GATE", "0") == "1"
@@ -829,11 +851,18 @@ class EpisodeController:
 
         yield from self._ensure_safe_height(0.24, grip_open)
         q_pre = self.ik.solve(p_site_pre, rot_grasp, self.q_target).q
+        if q_pre[2] < UNLEAN_APPROACH_J3_MIN:
+            return False
         yield from self._move_joint(q_pre, grip_open, settle=3)
-        yield from self._motion_in_phase(
+        if self.q_target[2] < UNLEAN_APPROACH_J3_MIN:
+            return False
+        reached = yield from self._motion_in_phase(
             self._move_cartesian(p_site_grasp, rot_grasp, grip_open, pos_speed=0.012, settle=3),
             "unlean_approach",
         )
+        if reached is False:
+            yield from self._move_joint(q_pre, grip_open, settle=2)
+            return False
         yield from self._grip_hold(0.0, steps=14, early_stop=True)
 
         # Pull back from fixture wall and lift
@@ -986,7 +1015,8 @@ class EpisodeController:
 
             # 1. If leaning or standing, lay bolt flat on clear table first, then re-observe
             if part.pose_hint in ("leaning", "standing"):
-                yield from self._unlean_bolt(part, fyaw)
+                if (yield from self._unlean_bolt(part, fyaw)) is False:
+                    continue
                 self.tracker.reset_part()
                 yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
                 part = self.tracker.filtered_part()

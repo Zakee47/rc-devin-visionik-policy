@@ -687,6 +687,10 @@ def _fit_fixture_pose(
     return best_pose, conf
 
 
+def stereo_fix_enabled() -> bool:
+    return os.environ.get("RC_STEREO_FIX", "1") == "1"
+
+
 def _calibrate_side_camera(
     img: np.ndarray,
     cam_name: str,
@@ -701,6 +705,14 @@ def _calibrate_side_camera(
     H, W = img.shape[:2]
     f = 0.5 * H / math.tan(math.radians(SIDE_CAMERA_FOVY) * 0.5)
     cx, cy = 0.5 * W, 0.5 * H
+
+    bounded = stereo_fix_enabled()
+    grid_limit_deg = 1.5 if bounded else 1.8
+    pos_limit = 0.015 if bounded else 0.040
+    rot_limit = math.radians(1.5 if bounded else 4.5)
+    pos_scale = 0.015 if bounded else 0.020
+    rot_scale = math.radians(1.5 if bounded else 2.2)
+    prior_weight = 0.3 if bounded else 0.03
 
     soft_fix, soft_tbl, grad_fine, grad_coarse = maps
     tbl_pts, tbl_ins = _table_border_samples()
@@ -758,10 +770,10 @@ def _calibrate_side_camera(
             pt_sc = np.where(ok, np.clip(s_in - s_out, -0.6, 2.0) + 0.025 * np.clip(ge, 0.0, 60.0), 0.0)
             total += 1.7 * (pt_sc.sum(axis=-1) / np.maximum(ok.sum(axis=-1), 1))
 
-        prior = 0.5 * (np.sum((dpos_b / 0.020) ** 2, axis=-1) + np.sum((drot_b / math.radians(2.2)) ** 2, axis=-1))
-        return total - 0.03 * prior
+        prior = 0.5 * (np.sum((dpos_b / pos_scale) ** 2, axis=-1) + np.sum((drot_b / rot_scale) ** 2, axis=-1))
+        return total - prior_weight * prior
 
-    ang = np.radians(np.linspace(-1.8, 1.8, 5))
+    ang = np.radians(np.linspace(-grid_limit_deg, grid_limit_deg, 5))
     rx, ry, rz = np.meshgrid(ang, ang, ang, indexing="ij")
     drot_grid = np.stack([rx.ravel(), ry.ravel(), rz.ravel()], axis=-1)
     dpos_grid = np.zeros_like(drot_grid)
@@ -787,11 +799,11 @@ def _calibrate_side_camera(
                     for sgn in (-1.0, 1.0):
                         r2 = dr.copy()
                         r2[ax] += sgn * r_step
-                        if abs(r2[ax]) <= math.radians(4.5):
+                        if abs(r2[ax]) <= rot_limit:
                             dps.append(dp); drs.append(r2)
                         p2 = dp.copy()
                         p2[ax] += sgn * p_step
-                        if abs(p2[ax]) <= 0.040:
+                        if abs(p2[ax]) <= pos_limit:
                             dps.append(p2); drs.append(dr)
                 dps_a, drs_a = np.array(dps), np.array(drs)
                 c_scs = eval_cam_batch(dps_a, drs_a, grad_fine, 2.5)
@@ -2005,6 +2017,8 @@ def _fit_candidate_3d(
     view_ctxs: dict[str, dict[str, Any]],
     fixture_xyyaw: np.ndarray,
     allow_leaning: bool = False,
+    *,
+    part_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Fit best (kit_part, pose_type, pos, axis, yaw, iou_score) across visible views."""
     view_obs = []
@@ -2074,6 +2088,8 @@ def _fit_candidate_3d(
         if allow_leaning:
             hypotheses.extend([("bolt_m16x50", "leaning"), ("bolt_m24x70", "leaning"), ("bolt_m30x100", "leaning")])  # v13 port
 
+    if part_id is not None:
+        hypotheses = [(label, pose) for label, pose in hypotheses if label == part_id]
     has_stereo = len(blobs_by_view) >= 2
 
     def _prior_adj(part: KitPart, ptype: str) -> float:
@@ -2558,7 +2574,7 @@ def _assign_roles(
 # Public Entry Point: estimate_scene(obs: dict) -> dict
 # ==============================================================================
 
-def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
+def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = None) -> dict[str, Any]:
     """Estimate 3D poses of tabletop parts and fixture seats from a wire observation.
 
     Parameters
@@ -2582,6 +2598,7 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
       - `camera_calibration`: dict of estimated side-camera calibration offsets
     """
     cad_preload_seconds = 0.0
+    hover_fix = os.environ.get("RC_HOVER_FIX") == "1"
     if os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
         cad_preload_seconds = _warm_cad_pose_cache()
     raw_images = obs.get("images") or {}
@@ -2621,6 +2638,13 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
         H, W = img_wrist.shape[:2]
         wrist_cam = _wrist_camera_from_proprio(proprio, W, H)
 
+    stereo_images = {"left": img_left, "right": img_right}
+    anchors = None
+    if stereo_fix_enabled() and len(nom_cams) == 2:
+        from .stereo_calibration import cached_side_anchors, refine_stereo_bundle
+
+        anchors = cached_side_anchors(stereo_images, nom_cams, stereo_anchor_cache)
+
     # 2. Fixture pose estimation
     goal_cam: Camera | None = None
     use_goal = _is_valid_goal_image(img_goal)
@@ -2631,11 +2655,14 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
         fixture_xyyaw, fix_conf = _fit_fixture_pose([(goal_cam, g_sf, g_gf, g_gc, None)])
     else:
         # Fallback without goal: calibrate side cameras on fixed table borders first, then fit fixture multi-view
-        pre_cams: dict[str, Camera] = {}
-        for name, img in (("left", img_left), ("right", img_right)):
-            if img is not None:
-                c_pre, _ = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], None)
-                pre_cams[name] = c_pre
+        if anchors is not None:
+            pre_cams = anchors[0]
+        else:
+            pre_cams: dict[str, Camera] = {}
+            for name, img in stereo_images.items():
+                if img is not None:
+                    c_pre, _ = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], None)
+                    pre_cams[name] = c_pre
         fit_views = []
         for name in ("left", "right"):
             if name in pre_cams:
@@ -2651,19 +2678,20 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
             fixture_xyyaw = np.array([FIXTURE_ORIGIN[0], FIXTURE_ORIGIN[1], V13.FIXTURE_NOMINAL_YAW])  # v13 port
             fix_conf = 0.0
 
+    # 3. Calibrate side cameras using fixed table borders + fitted 3D fixture silhouette
+    if anchors is not None:
+        cams, fixture_xyyaw, cam_cal_info = refine_stereo_bundle(stereo_images, nom_cams, anchors, fixture_xyyaw)
+    else:
+        cams: dict[str, Camera] = {}
+        cam_cal_info: dict[str, Any] = {}
+        for name, img in stereo_images.items():
+            if img is not None:
+                cam_cal, info = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], fixture_xyyaw)
+                cams[name] = cam_cal
+                cam_cal_info[name] = info
+    rob_masks = {name: _project_capsules_mask(capsules, cam, pad_px=4.0) for name, cam in cams.items()}
     fx, fy, fyaw = float(fixture_xyyaw[0]), float(fixture_xyyaw[1]), float(fixture_xyyaw[2])
     seats, seat_meta = _seats_from_fixture_pose(fx, fy, fyaw)
-
-    # 3. Calibrate side cameras using fixed table borders + fitted 3D fixture silhouette
-    cams: dict[str, Camera] = {}
-    cam_cal_info: dict[str, Any] = {}
-    rob_masks: dict[str, np.ndarray] = {}
-    for name, img in (("left", img_left), ("right", img_right)):
-        if img is not None:
-            cam_cal, info = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], fixture_xyyaw)
-            cams[name] = cam_cal
-            cam_cal_info[name] = info
-            rob_masks[name] = _project_capsules_mask(capsules, cam_cal, pad_px=4.0)
 
     if overhead_cam is not None:
         cams["overhead"] = overhead_cam
@@ -2941,6 +2969,7 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
             default=0.0,
         )
         triangulation_residual = float(epi) if len(blobs_map) >= 2 else None
+        support = {"blob_pixel_areas": {name: blob.area for name, blob in blobs_map.items()}} if hover_fix else {}
 
         # Deduplicate against already added parts (within 22mm)
         dup = False
@@ -2956,6 +2985,7 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
                         "triangulation_residual_m": triangulation_residual,
                         "per_view_xy_estimates": per_view_xy,
                         "per_view_disagreement_m": view_disagreement,
+                        **support,
                     })
                     if pca_meta is not None:
                         prev.update({
@@ -2987,6 +3017,7 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
                 "triangulation_residual_m": triangulation_residual,
                 "per_view_xy_estimates": per_view_xy,
                 "per_view_disagreement_m": view_disagreement,
+                **support,
             }
             if pca_meta is not None:
                 part_out.update({
@@ -3007,6 +3038,8 @@ def estimate_scene(obs: dict[str, Any]) -> dict[str, Any]:
     #    whose head/shank sits closely against the -y face and is hidden in `left`)
     extra_leaning = _detect_leaning_bolt_negy(cams, view_ctxs, fixture_xyyaw, parts_out)
     for lp in extra_leaning:
+        if hover_fix:
+            lp["blob_pixel_areas"] = {}
         lp_pos = np.asarray(lp["position"], float)
         replaced = False
         for prev in parts_out:

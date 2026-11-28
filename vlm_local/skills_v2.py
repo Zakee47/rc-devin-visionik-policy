@@ -89,7 +89,8 @@ class PlacementV2Mixin:
                 return
             seats, fyaw, _ = self._get_filtered_fixture()
             if part.pose_hint in ("leaning", "standing"):
-                yield from self._unlean_bolt(part, fyaw)
+                if (yield from self._unlean_bolt(part, fyaw)) is False:
+                    continue
                 self.tracker.reset_part()
                 yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
                 part = self.tracker.filtered_part()

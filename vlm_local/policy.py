@@ -7,18 +7,23 @@ returns nothing executable (and is selectable as the baseline).
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
+from pathlib import Path
 import time
 from typing import Any
 
 import numpy as np
 
 from .classical import vision as V
+from .classical import v13_cell as V13
 from .classical.kinematics import (
+    CONTROL_PERIOD_S,
     NUM_JOINTS,
     SAFE_STEP_LIMIT,
     SAFETY_BOX_MARGIN_M,
+    UNLEAN_APPROACH_J3_MIN,
     govern_tool0_speed,
     safety_plane_margins,
 )
@@ -31,6 +36,15 @@ UNLEAN_APPROACH_TRACKING_LIMIT_RAD = 0.10
 BOLT_TRANSIT_TRACKING_LIMIT_RAD = 0.12
 TRANSIT_SPEED_LIMIT_M_S = 0.50
 CONTACT_SPEED_LIMIT_M_S = 0.25
+_GUARDED_JOINTS = [0, 2]
+_JOINT_COMMAND_LO = np.array([V13.HOME_Q[0] - math.radians(89.5), math.radians(-159.5)])
+_JOINT_COMMAND_HI = np.array([V13.HOME_Q[0] + math.radians(89.5), math.radians(-30.5)])
+_UNLEAN_JOINT_COMMAND_LO = np.array([_JOINT_COMMAND_LO[0], UNLEAN_APPROACH_J3_MIN])
+# Public pack servoj: 5 ms substeps, 100 ms lookahead, and kv/kp velocity feed-forward.
+_SERVO_RETAIN = 1.0 - 0.005 / 0.1
+_SERVO_RETAIN_AT_END = _SERVO_RETAIN ** round(CONTROL_PERIOD_S / 0.005)
+_SERVO_FEEDFORWARD = np.array([237 / 2000, 105 / 2000]) / CONTROL_PERIOD_S
+LOG = logging.getLogger(__name__)
 
 
 def speed_limit_for_phase(phase: str) -> float:
@@ -78,6 +92,40 @@ def workspace_guarded_delta(q_target: np.ndarray, delta: np.ndarray) -> np.ndarr
     return lo * delta
 
 
+def joint_limit_guarded_delta(
+    q_target: np.ndarray, delta: np.ndarray, servo_start: np.ndarray | None = None, *,
+    phase: str = "transit",
+) -> np.ndarray:
+    start = q_target[_GUARDED_JOINTS]
+    servo = start if servo_start is None else servo_start
+    lower = _UNLEAN_JOINT_COMMAND_LO if phase == "unlean_approach" else _JOINT_COMMAND_LO
+
+    def inside(q: np.ndarray) -> bool:
+        return bool(np.all(q >= lower) and np.all(q <= _JOINT_COMMAND_HI))
+
+    def safe(fraction: float) -> bool:
+        dq = fraction * delta[_GUARDED_JOINTS]
+        end = start + dq
+        feedforward = _SERVO_FEEDFORWARD * dq
+        # The lookahead is monotone within one control interval; check both endpoints.
+        first = end + _SERVO_RETAIN * (servo - end) + feedforward
+        last = end + _SERVO_RETAIN_AT_END * (servo - end) + feedforward
+        return inside(end) and inside(first) and inside(last)
+
+    if not inside(start) or not safe(0.0):
+        return np.zeros_like(delta)
+    if safe(1.0):
+        return delta
+    lo, hi = 0.0, 1.0
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        if safe(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo * delta
+
+
 class VLMPolicy:
     def __init__(self, planner=None, *, fallback_to_hardcoded: bool = True, rule_first: bool = False) -> None:
         self.planner = planner or HardcodedPlanner()
@@ -87,6 +135,9 @@ class VLMPolicy:
         self._ep: Any = None
         self._ctrl: VLMEpisodeController | None = None
         self._last: tuple | None = None
+        self._joint_servo: np.ndarray | None = None
+        self._stereo_cache: dict = {}
+        self._part_identity = None
         self.reset_stats()
 
     # --------------------------------------------------------------- bookkeeping
@@ -99,6 +150,21 @@ class VLMPolicy:
 
     def load(self) -> None:
         self._ep, self._ctrl, self._last = None, None, None
+        self._joint_servo = None
+        self._stereo_cache.clear()
+        self._part_identity = None
+        if os.environ.get("RC_PART_ID_V2") != "1":
+            return
+        weights = Path(os.environ.get("RC_WEIGHTS_DIR") or "/weights") / "part_id_v2"
+        try:
+            import torch
+
+            from .classical.part_identity_v2 import PartIdentityV2
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self._part_identity = PartIdentityV2(weights, device=device, pose_mode="classical")
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("RC_PART_ID_V2 disabled: could not load %s (%s); using classical vision", weights, exc)
 
     @property
     def events(self) -> list[dict]:
@@ -106,7 +172,10 @@ class VLMPolicy:
 
     # --------------------------------------------------------------- act
     @staticmethod
-    def _action(dq, grip, q_ref=None, max_speed=TRANSIT_SPEED_LIMIT_M_S, *, qvel=None, q_target=None) -> dict[str, Any]:
+    def _action(
+        dq, grip, q_ref=None, max_speed=TRANSIT_SPEED_LIMIT_M_S, *, qvel=None, q_target=None,
+        joint_servo=None, phase="transit",
+    ) -> dict[str, Any]:
         delta = np.array(
             [
                 max(
@@ -128,6 +197,8 @@ class VLMPolicy:
             delta, _ = govern_tool0_speed(
                 np.asarray(q_ref, dtype=np.float64), delta, max_speed=max_speed, qvel=qvel
             )
+        if q_target is not None:
+            delta = joint_limit_guarded_delta(q_target, delta, joint_servo, phase=phase)
         vals = [float(value) for value in delta]
         g = float(grip) if math.isfinite(float(grip)) else 0.8
         return {"type": "joint_delta", "values": vals, "gripper": max(0.0, min(1.0, g))}
@@ -152,9 +223,11 @@ class VLMPolicy:
         if self._ctrl is None or ep != self._ep or step == 0:
             self._ep = ep
             self.reset_stats()
+            self._stereo_cache.clear()
             scene = self._estimate(obs)
             goals = self._plan(obs, scene)
             self._ctrl = VLMEpisodeController(obs, goals)
+            self._joint_servo = None
         elif self._ctrl.want_vision or self._ctrl.scene is None:
             scene = self._estimate(obs)
         q_ref = self._ctrl.q_target.copy()
@@ -165,12 +238,17 @@ class VLMPolicy:
         qvel = np.asarray(proprio.get("joint_vel"), dtype=np.float64).reshape(-1)
         if qvel.size != NUM_JOINTS or not np.all(np.isfinite(qvel)):
             qvel = None
+        if self._joint_servo is None:
+            self._joint_servo = q_ref[_GUARDED_JOINTS].copy()
         dq, grip = self._ctrl.step(obs, scene)
         phase = self._ctrl.motion_phase
         dq = tracking_limited_delta(q_ref, dq, q_measured, phase)
         max_speed = speed_limit_for_phase(phase)
-        action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref)
+        action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref,
+                              joint_servo=self._joint_servo, phase=phase)
         self._ctrl.q_target = q_ref + np.asarray(action["values"], dtype=np.float64)
+        joint_target = self._ctrl.q_target[_GUARDED_JOINTS]
+        self._joint_servo = joint_target + _SERVO_RETAIN_AT_END * (self._joint_servo - joint_target)
         self._last = ((ep, step), action)
         return action
 
@@ -180,6 +258,10 @@ class VLMPolicy:
             oracle_scene = obs.pop("_oracle_scene", None)
             if os.environ.get("RC_ORACLE_PERCEPTION", "0") == "1" and oracle_scene is not None:
                 return normalize_scene(oracle_scene)
+            if self._part_identity is not None:
+                return normalize_scene(self._part_identity.estimate_scene(obs))
+            if V.stereo_fix_enabled():
+                return normalize_scene(V.estimate_scene(obs, stereo_anchor_cache=self._stereo_cache))
             return normalize_scene(V.estimate_scene(obs))
         except Exception:  # noqa: BLE001
             self.vision_errors += 1

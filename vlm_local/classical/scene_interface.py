@@ -570,6 +570,12 @@ def _in_reachable_table(pos: np.ndarray) -> bool:
     )
 
 
+def has_trusted_identity(part: PartEstimate, goal: GoalSpec) -> bool:
+    identity = part.extra.get("v2_identity_confidence")
+    return (part.raw_kind == goal.part_model and isinstance(identity, (int, float))
+            and .83 <= identity <= 1.)
+
+
 def select_target_part(
     scene: SceneEstimate,
     goal: GoalSpec,
@@ -580,16 +586,18 @@ def select_target_part(
 ) -> PartEstimate | None:
     """Confidence-based selection of the best part matching `goal`."""
     def _is_forbidden(p: PartEstimate) -> bool:
+        if p.extra.get("pose_source") == "unavailable":
+            return True
         role = (p.role or "").lower()
         rk = p.raw_kind.lower()
         if goal.selector in ("smaller_bolt", "nearer_tray_bolt"):
             # Hard-reject explicitly classified decoys or wrong bolt sizes (e.g. M24 decoy left on table after M16 is seated)
-            if role in ("large_bolt", "decoy", "decoy_bolt", "bolt_m24"):
+            if role in ("large_bolt", "decoy", "decoy_bolt", "bolt_m24") and not has_trusted_identity(p, goal):
                 return True
             if "m24" in rk or "m30" in rk or "large" in rk:
                 return True
         elif goal.selector == "nut":
-            if role in ("decoy", "clutter") and goal.part_model == "nut_m30":
+            if role in ("decoy", "clutter") and goal.part_model == "nut_m30" and not has_trusted_identity(p, goal):
                 return True
         if exclude_positions:
             for ex in exclude_positions:
@@ -625,7 +633,7 @@ def select_target_part(
     tray_xy = scene.seats.get("tray", np.array([0.6265, 0.10, 0.004]))[:2]
 
     def score_candidate(p: PartEstimate) -> float:
-        s = 2.0 * p.confidence
+        s = 2.0 * p.confidence + (12.0 if has_trusted_identity(p, goal) else 0.)
         role = (p.role or "").lower()
         rk = p.raw_kind.lower()
         colour = str(p.extra.get("colour") or p.extra.get("color") or "").lower()
