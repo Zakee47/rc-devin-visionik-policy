@@ -14,23 +14,22 @@ import logging
 import math
 import os
 from dataclasses import replace
+from itertools import chain
 from typing import Any, Iterator
 
 import numpy as np
 
 from . import v13_cell as V13  # v13 port
+from .carry import (CARRY_CLEARANCE_M, bolt_fixture_carry, carry_clearance, cartesian_path, elevated_carry_height,
+                    joint_path, safe_carry_enabled)
 from .kinematics import (
     HOME_Q,
     NUM_JOINTS,
-    PAD_HALF_WIDTH_X,
-    PAD_TIP_BOLT_M16,
-    PAD_TIP_BOLT_M30,
-    PAD_TIP_CLOSED,
-    PAD_TIP_NUT_FLAT,
-    PAD_TIP_WASHER,
+    ROBOTIQ_2F140,
     SAFE_STEP_LIMIT,
     UNLEAN_APPROACH_J3_MIN,
     BoundedDampedIK,
+    active_embodiment,
     axis_angle_to_mat,
     clearance_penalty,
     closest_hex_yaw,
@@ -70,6 +69,25 @@ WRIST_HOVER_HEIGHT_M = 0.100
 HIGH_TRANSIT_Z = 0.24
 TRAY_FAST_CARRY_MIN_Z = 0.25
 LOG = logging.getLogger(__name__)
+PART_GRIP_THRESHOLDS = {
+    "bolt_m16x50": 0.125,
+    "bolt_m24x70": 0.195,
+    "bolt_m30x100": 0.235,
+    "nut_m12": 0.080,
+    "nut_m16": 0.160,
+    "nut_m20": 0.205,
+    "nut_m24": 0.265,
+    "nut_m30": 0.335,
+    "nut_m36": 0.395,
+    "washer_m12": 0.130,
+    "washer_m16": 0.185,
+    "washer_m20": 0.225,
+    "washer_m33": 0.420,
+}
+
+
+def _part_grip_table_enabled() -> bool:
+    return os.environ.get("RC_PART_GRIP_TABLE", os.environ.get("RC_SMALL_WASHER_TRAY", "1")) == "1"
 
 
 def _fast_path_enabled() -> bool:
@@ -206,7 +224,7 @@ def _extract_proprio(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _min_grip_for_part(part_model: str) -> float:
+def _legacy_min_grip_for_part(part_model: str) -> float:
     if "washer" in part_model:
         return 0.34
     if "nut" in part_model:
@@ -231,6 +249,68 @@ class EpisodeController:
 
     def _with_optimization(self, flag, operation, default):
         return _with_optimization(self, flag, operation, default)
+
+    def _min_grip_for_part(self, model: str) -> float:
+        default = _legacy_min_grip_for_part(model)
+        if not _part_grip_table_enabled() or active_embodiment.get().gripper.model != ROBOTIQ_2F140.model:
+            return default
+        return self._with_optimization(
+            "RC_PART_GRIP_TABLE", lambda: PART_GRIP_THRESHOLDS.get(model, default), default,
+        )
+
+    def _carry_height(self, base, model, seat, mode, fixture_xy, fixture_yaw, path, held_pose, *,
+                      rotate_to_insert=False):
+        if not safe_carry_enabled() or not bolt_fixture_carry(model, seat):
+            return base
+
+        def predict():
+            part_center, part_axis = held_pose()
+            part, gripper = carry_clearance(path(), model, part_center, part_axis, fixture_xy, fixture_yaw)
+            height = base
+            if min(part, gripper) < CARRY_CLEARANCE_M:
+                height = elevated_carry_height(base, model, mode, rotate_to_insert=rotate_to_insert)
+            if hasattr(self, "_log"):
+                self._log("carry_clearance", model=model, seat=seat, part_m=round(part, 5),
+                          gripper_m=round(gripper, 5), raised=bool(height > base))
+            return height
+
+        return self._with_optimization("RC_SAFE_CARRY", predict, base)
+
+    def _execute_bolt_transfer(self, model, seat, fixture_xy, fixture_yaw, s_pre, s_ins, rot, part_center, *,
+                               phase_guard=False):
+        s_transit = np.array([s_pre[0], s_pre[1], active_embodiment.get().bolt_transit_z], dtype=np.float64)
+        q_cur = self.q_target.copy()
+        q_ins = self.ik.solve(s_ins, rot, q_cur, wrist_up=True).q
+        q_pre = self.ik.solve(s_pre, rot, q_ins, wrist_up=True).q
+        q_transit = self.ik.solve(s_transit, rot, q_pre, wrist_up=True).q
+        q_mid = None
+        if q_cur[4] * q_transit[4] < 0.0:
+            q_mid = 0.5 * (q_cur + q_transit)
+            q_mid[1] = min(float(q_mid[1]), -1.55)
+            q_mid[2] = min(float(q_mid[2]), 1.75)
+        waypoints = (q_transit,) if q_mid is None else (q_mid, q_transit)
+        lift_z = self._carry_height(
+            s_transit[2], model, seat, "lying", fixture_xy, fixture_yaw,
+            lambda: chain(joint_path(q_cur, waypoints),
+                          cartesian_path(fk_pose(q_transit), (s_pre, rot))),
+            lambda: (part_center, (-1.0, 0.0, 0.0)), rotate_to_insert=True,
+        )
+        if lift_z > s_transit[2]:
+            cur_p, cur_r = fk_pose(q_cur)
+            if lift_z > cur_p[2]:
+                yield from self._move_cartesian(
+                    np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.024, settle=2,
+                )
+            s_transit[2] = lift_z
+            motion = self._move_cartesian(
+                s_transit, rot, 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+            )
+        else:
+            if q_mid is not None:
+                yield from self._move_joint(q_mid, 0.0, settle=0)
+            motion = self._move_joint(q_transit, 0.0, settle=2)
+        yield from self._bolt_transit_motion(motion) if phase_guard else motion
+        return s_transit
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
@@ -777,17 +857,19 @@ class EpisodeController:
         if goal.part_kind == "washer":
             geom = FASTENER_GEOM["washer_m33"]
             grasp_yaw = nearest_pi_yaw(fyaw, ref_yaw)
-            z_tip = max(float(pos[2]) - 0.5 * geom["thickness"], 0.0) + PAD_TIP_WASHER + 0.0015
+            z_tip = (max(float(pos[2]) - 0.5 * geom["thickness"], 0.0)
+                     + active_embodiment.get().gripper.pad_tip_washer + 0.0015)
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.82, 0.24, {"mode": "washer", "grasp_yaw": grasp_yaw}
 
         # Bolt (M30x60 or generic)
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m30x100"])
+        pad_tip = active_embodiment.get().gripper.pad_tip_bolt_m30
         mode = part.pose_hint
         if mode == "standing":
             # Standing on head, shank points straight up: grip upper shank above head
             grasp_yaw = nearest_pi_yaw(fyaw + math.pi / 2.0, ref_yaw)
-            z_tip = geom["head_height"] + 0.015 + PAD_TIP_BOLT_M30
+            z_tip = geom["head_height"] + 0.015 + pad_tip
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.65, 0.27, {"mode": "standing", "grasp_yaw": grasp_yaw}
 
@@ -804,7 +886,7 @@ class EpisodeController:
                 grasp_yaw = math.atan2(float(dir_xy[1]), float(dir_xy[0]))
             else:
                 grasp_yaw = math.atan2(math.cos(fyaw), -math.sin(fyaw))
-            z_tip = max(float(pos[2]) - 0.010, 0.022) + PAD_TIP_BOLT_M30
+            z_tip = max(float(pos[2]) - 0.010, 0.022) + pad_tip
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.65, 0.27, {"mode": "leaning", "grasp_yaw": grasp_yaw}
 
@@ -819,7 +901,7 @@ class EpisodeController:
         p_shank = pos.copy()
         if part.axis_directed:
             p_shank = pos + 0.003 * part.axis
-        z_tip = max(float(p_shank[2]) - 0.5 * geom["diameter"], 0.004) + PAD_TIP_BOLT_M30
+        z_tip = max(float(p_shank[2]) - 0.5 * geom["diameter"], 0.004) + pad_tip
         grasp_pos = np.array([float(p_shank[0]), float(p_shank[1]), z_tip], dtype=np.float64)
         return (
             grasp_pos,
@@ -830,8 +912,9 @@ class EpisodeController:
         )
 
     def _execute_tray_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         max_attempts = 4
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(max_attempts):
@@ -921,13 +1004,13 @@ class EpisodeController:
             # 6. Lower gently into tray
             self.motion_phase = "contact"
             if goal.part_kind == "washer":
-                drop_z = TRAY_FLOOR_Z + 0.006 + PAD_TIP_WASHER
+                drop_z = TRAY_FLOOR_Z + 0.006 + gripper.pad_tip_washer
             elif mode == "standing":
-                drop_z = TRAY_FLOOR_Z + 0.036 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.036 + gripper.pad_tip_bolt_m30
             elif mode == "leaning":
-                drop_z = TRAY_FLOOR_Z + 0.032 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.032 + gripper.pad_tip_bolt_m30
             else:
-                drop_z = TRAY_FLOOR_Z + 0.018 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.018 + gripper.pad_tip_bolt_m30
 
             lower_pos = np.array([float(tray_xyz[0]), float(tray_xyz[1]), drop_z], dtype=np.float64)
             yield from self._move_cartesian(
@@ -1038,7 +1121,7 @@ class EpisodeController:
         d_along = 0.004
         p_grasp = pos + d_along * ax_xy
         rot_grasp = site_rot_from_zx(np.array([0.0, 0.0, -1.0]), -ax_xy)
-        z_grasp = max(0.002, float(pos[2]) - 0.008) + PAD_TIP_BOLT_M16
+        z_grasp = max(0.002, float(pos[2]) - 0.008) + active_embodiment.get().gripper.pad_tip_bolt_m16
         grasp_pos = np.array([float(p_grasp[0]), float(p_grasp[1]), z_grasp], dtype=np.float64)
         hover_z = max(0.27, z_grasp + 0.12)
         return grasp_pos, rot_grasp, 0.50, hover_z, {"d_along": d_along, "axis_xy": ax_xy}
@@ -1123,9 +1206,10 @@ class EpisodeController:
                 return
 
     def _execute_bolt_hole_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m16x50"])
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["bore_m16"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):
@@ -1188,11 +1272,11 @@ class EpisodeController:
                     continue
 
             # 4. Compute exact insertion pose using pure proprio + known M16 bolt geometry
-            seats, fyaw, _ = self._get_filtered_fixture()
+            seats, fyaw, fixture_xy = self._get_filtered_fixture()
             seat_xyz = seats[goal.seat_id]
             top_z = float(seat_geom["top_z"])
             # Bolt shank center on table is ~0.0103 m above table; ee_at_grasp[2] gives exact z_s
-            z_s_held = float(np.clip(ee_at_grasp[2] - 0.0103, 0.120, 0.138))
+            z_s_held = float(np.clip(ee_at_grasp[2] - 0.0103, *gripper.held_bolt_offset_z))
             p_s_b = np.array([d_along, 0.0, z_s_held], dtype=np.float64)
 
             # Insertion orientation: bolt +axis (-x_site) -> [0, 0, +1] (so x_site = [0, 0, -1]),
@@ -1210,9 +1294,9 @@ class EpisodeController:
 
             # Keep lowest pad edge >= top_z + 2 mm
             pad_z_drop = (
-                abs(float(rot_insert[2, 0])) * PAD_HALF_WIDTH_X
-                + abs(float(rot_insert[2, 1])) * 0.012
-                + max(0.0, -float(rot_insert[2, 2])) * PAD_TIP_BOLT_M16
+                abs(float(rot_insert[2, 0])) * gripper.pad_half_width_x
+                + abs(float(rot_insert[2, 1])) * gripper.insertion_pad_half_y
+                + max(0.0, -float(rot_insert[2, 2])) * gripper.pad_tip_bolt_m16
             )
             min_site_z = top_z + 0.002 + pad_z_drop
 
@@ -1232,22 +1316,10 @@ class EpisodeController:
                 dtype=np.float64,
             )
 
-            # Solve wrist-up IK backwards from s_ins -> s_pre -> s_transit to stay on ONE wrist-up branch
-            q_ins_ref = self.ik.solve(s_ins, rot_insert, self.q_target, wrist_up=True).q
-            q_pre_ref = self.ik.solve(s_pre, rot_insert, q_ins_ref, wrist_up=True).q
-            s_transit = np.array([s_pre[0], s_pre[1], 0.275], dtype=np.float64)
-            q_transit = self.ik.solve(s_transit, rot_insert, q_pre_ref, wrist_up=True).q
-
-            # Safe elevated midpoint if flipping wrist_2 sign across 0
-            q_cur = self.q_target.copy()
-            if q_cur[4] * q_transit[4] < 0.0:
-                q_mid = 0.5 * (q_cur + q_transit)
-                q_mid[1] = min(float(q_mid[1]), -1.55)
-                q_mid[2] = min(float(q_mid[2]), 1.75)
-                yield from self._move_joint(q_mid, 0.0, settle=0)
-
             self.motion_phase = "transit"
-            yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
+            s_transit = yield from self._execute_bolt_transfer(
+                goal.part_model, goal.seat_id, fixture_xy, fyaw, s_pre, s_ins, rot_insert, p_s_b, phase_guard=True,
+            )
             self.motion_phase = "contact"
             yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
 
@@ -1304,7 +1376,7 @@ class EpisodeController:
                 best_dir = d
 
         rot_push = site_rot_from_zx(np.array([0.0, 0.0, -1.0]), best_dir)
-        z_site = 0.036 + PAD_TIP_CLOSED
+        z_site = 0.036 + active_embodiment.get().gripper.pad_tip_closed
         p_start = np.array([pos[0] - 0.048 * best_dir[0], pos[1] - 0.048 * best_dir[1], z_site], dtype=np.float64)
         p_end = np.array([pos[0] + 0.038 * best_dir[0], pos[1] + 0.038 * best_dir[1], z_site], dtype=np.float64)
         p_hover = np.array([p_start[0], p_start[1], 0.25], dtype=np.float64)
@@ -1336,7 +1408,7 @@ class EpisodeController:
         rot_grasp = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), y_site)
 
         # Grip upper 11 mm of 25.6 mm nut so fingertips stay > top_z (0.075) when nut bottom hits floor_z (0.062)
-        z_grasp = 0.0145 + PAD_TIP_NUT_FLAT
+        z_grasp = 0.0145 + active_embodiment.get().gripper.pad_tip_nut_flat
         grasp_pos = np.array([float(pos[0]), float(pos[1]), z_grasp], dtype=np.float64)
         return grasp_pos, rot_grasp, 0.78, 0.25, {"grasp_y_yaw": grasp_y_yaw}
 
@@ -1417,8 +1489,9 @@ class EpisodeController:
                 return
 
     def _execute_nut_pocket_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["hex_m30"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):
@@ -1476,9 +1549,9 @@ class EpisodeController:
             rot_place = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), y_site)
 
             # Fingertips stay 1.5 mm above top_z (0.075), placing nut bottom ~0.0 mm above floor_z (0.062)
-            s_place_z = top_z + 0.0015 + PAD_TIP_NUT_FLAT
+            s_place_z = top_z + 0.0015 + gripper.pad_tip_nut_flat
             s_place = np.array([float(seat_xyz[0]), float(seat_xyz[1]), s_place_z], dtype=np.float64)
-            s_pre = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.045 + PAD_TIP_NUT_FLAT])
+            s_pre = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.045 + gripper.pad_tip_nut_flat])
             s_transit = np.array([float(seat_xyz[0]), float(seat_xyz[1]), 0.295], dtype=np.float64)
 
             # Use smooth Cartesian transit while holding the nut so arm never flips IK branches mid-carry
@@ -1495,12 +1568,14 @@ class EpisodeController:
             # 6. Release, lift slightly, then perform a gentle blunt-finger top-seat press
             #    (settles any nut perched 2-6 mm high on the 4 mm hex pocket lead-in chamfer)
             yield from self._grip_hold(0.80, steps=10, early_stop=True)
-            s_clear_top = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.042 + PAD_TIP_CLOSED])
+            s_clear_top = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.042 + gripper.pad_tip_closed])
             yield from self._move_cartesian(s_clear_top, rot_place, 0.80, pos_speed=0.024, settle=1)
             yield from self._grip_hold(0.0, steps=10, early_stop=True)
             # Seated M30 nut top face is floor_z (0.062) + thickness (0.0256) = 0.0876 m.
             # Pressing closed fingertip to 0.0885 m settles perched nuts without jamming seated ones.
-            s_tap = np.array([float(seat_xyz[0]), float(seat_xyz[1]), float(seat_geom["floor_z"]) + 0.0265 + PAD_TIP_CLOSED])
+            s_tap = np.array([
+                float(seat_xyz[0]), float(seat_xyz[1]), float(seat_geom["floor_z"]) + 0.0265 + gripper.pad_tip_closed,
+            ])
             self.motion_phase = "contact"
             yield from self._move_cartesian(
                 s_tap, rot_place, 0.0, pos_speed=0.010, max_step=0.030, settle=2

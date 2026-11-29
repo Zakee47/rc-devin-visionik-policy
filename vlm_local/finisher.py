@@ -19,7 +19,7 @@ Interface (kept free of controller internals so it can later sit on top of a lea
 
 MotionHost protocol (provided by `EpisodeController`): q_target, ik, proprio (ee_pos, ee_rot, gripper, joint_pos/vel),
 scene, tracker, `_emit_toward/_emit_hold/_move_cartesian/_move_joint/_grip_hold/_move_to_vantage/
-_get_filtered_fixture/_observe_target/_select` -- the same primitives the old skills use.
+_get_filtered_fixture/_observe_target/_select/_execute_bolt_transfer`.
 
 Everything geometric is derived from `FASTENER_GEOM` (part) and `SEAT_LOCAL_GEOM` (seat); nothing is M16- or M30-specific.
 """
@@ -31,9 +31,8 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .classical.kinematics import (PAD_HALF_WIDTH_X, PAD_TIP_BOLT_M16, PAD_TIP_BOLT_M24, PAD_TIP_BOLT_M30,
-                                   PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, closest_hex_yaw, fk_pose, site_rot_from_zx,
-                                   site_rot_from_zy, slerp_rot, wrap_angle)
+from .classical.kinematics import (active_embodiment, closest_hex_yaw, fk_pose, site_rot_from_zx, site_rot_from_zy,
+                                   slerp_rot, wrap_angle)
 from .classical.scene_interface import FASTENER_GEOM, SEAT_LOCAL_GEOM, PartEstimate, is_part_in_seat
 
 StepCommand = tuple  # (dq_6, gripper_01, want_vision_next_step)
@@ -43,7 +42,10 @@ StepCommand = tuple  # (dq_6, gripper_01, want_vision_next_step)
 
 def bolt_pad_tip(model: str) -> float:
     d = FASTENER_GEOM.get(model, FASTENER_GEOM["bolt_m16x50"])["diameter"]
-    return PAD_TIP_BOLT_M16 if d <= 0.0165 else (PAD_TIP_BOLT_M24 if d <= 0.0245 else PAD_TIP_BOLT_M30)
+    gripper = active_embodiment.get().gripper
+    if d <= 0.0165:
+        return gripper.pad_tip_bolt_m16
+    return gripper.pad_tip_bolt_m24 if d <= 0.0245 else gripper.pad_tip_bolt_m30
 
 
 def bolt_geom(model: str) -> dict[str, float]:
@@ -54,7 +56,7 @@ def bolt_grasp_d_along(model: str) -> float:
     """Pad centre offset (m) from the bolt centre toward the head: as close to the head as the pad allows with a 2.5 mm gap
     to the head bearing face, capped at the 4 mm the M16 skill used (M16 -> 4 mm, M24 -> 1.5 mm, M30 -> 4 mm)."""
     g = bolt_geom(model)
-    return float(min(0.004, g["under_head_x"] - PAD_HALF_WIDTH_X - 0.0025))
+    return float(min(0.004, g["under_head_x"] - active_embodiment.get().gripper.pad_half_width_x - 0.0025))
 
 
 def bolt_axis_height_when_lying(model: str) -> float:
@@ -126,7 +128,7 @@ class PlacementFinisher:
         """Insert/seat the held part, release only when aligned, retreat, then verify from the cameras."""
         c = self.c
         sg = SEAT_LOCAL_GEOM[seat_id]
-        seats, fyaw, _ = c._get_filtered_fixture()
+        seats, fyaw, fixture_xy = c._get_filtered_fixture()
         seat_xyz = np.asarray(seats[seat_id], float)
         if held.kind == "bolt":
             plan = self._bolt_plan(held, seat_id, sg, seat_xyz, fyaw)
@@ -135,7 +137,7 @@ class PlacementFinisher:
         plan["seat_id"] = seat_id
         stages: list[dict[str, Any]] = []
 
-        yield from self._approach(plan)
+        yield from self._approach(plan, held, fixture_xy)
         yield from self._refine_held(plan, held)
         released_ok = False
         for attempt in range(self.max_release_tries):
@@ -157,6 +159,7 @@ class PlacementFinisher:
 
     # ---------------------------------------------------------------- plans (all poses derived from geometry)
     def _bolt_plan(self, held: HeldPart, seat_id: str, sg: dict, seat_xyz: np.ndarray, fyaw: float) -> dict[str, Any]:
+        gripper = active_embodiment.get().gripper
         g = bolt_geom(held.model)
         top_z = float(sg["top_z"])
         z_s_held = float(held.ee_at_grasp[2] - held.axis_height)
@@ -165,7 +168,8 @@ class PlacementFinisher:
         rot = site_rot_from_zx(approach_xy, np.array([0.0, 0.0, -1.0]))
         off = rot @ p_s_b
         pad_tip = bolt_pad_tip(held.model)
-        pad_z_drop = abs(rot[2, 0]) * PAD_HALF_WIDTH_X + abs(rot[2, 1]) * 0.012 + max(0.0, -rot[2, 2]) * pad_tip
+        pad_z_drop = (abs(rot[2, 0]) * gripper.pad_half_width_x + abs(rot[2, 1]) * gripper.insertion_pad_half_y
+                      + max(0.0, -rot[2, 2]) * pad_tip)
         min_site_z = top_z + 0.002 + pad_z_drop
         b_pre = np.array([seat_xyz[0], seat_xyz[1], top_z + 0.025 - g["tip_x"]])
         s_pre = b_pre - off
@@ -178,45 +182,40 @@ class PlacementFinisher:
         return {
             "kind": "bolt", "rot": rot, "s_pre": s_pre, "s_end": s_ins, "wrist_up": True, "grip": 0.0,
             "s_transit": np.array([s_pre[0], s_pre[1], 0.275]), "g_release": 0.65,
+            "part_center": p_s_b,
             "clearance": clearance, "chamfer": float(sg["chamfer"]), "stall_lag": 0.006, "stall_margin": 0.004,
             "seat_xyz": seat_xyz, "fyaw": fyaw, "pad_tip": pad_tip,
             "xy_tol": max(self.tol.xy_floor, 0.5 * clearance + 0.001),
         }
 
     def _nut_plan(self, held: HeldPart, seat_id: str, sg: dict, seat_xyz: np.ndarray, fyaw: float) -> dict[str, Any]:
+        gripper = active_embodiment.get().gripper
         c = self.c
         top_z, floor_z = float(sg["top_z"]), float(sg["floor_z"])
         nut = FASTENER_GEOM.get(held.model, FASTENER_GEOM["nut_m30"])
         flat_normal_yaw = math.pi / 2.0 + fyaw
         des_y_yaw = closest_hex_yaw(c._cur_y_yaw(), flat_normal_yaw)
         rot = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), np.array([math.cos(des_y_yaw), math.sin(des_y_yaw), 0.0]))
-        s_end_z = max(floor_z + 0.001, top_z - 0.013) + held.nut_pad_bottom + PAD_TIP_NUT_FLAT   # nut bottom ~2 mm above the M30 floor
-        s_pre = np.array([seat_xyz[0], seat_xyz[1], top_z + 0.045 + PAD_TIP_NUT_FLAT])
+        s_end_z = max(floor_z + 0.001, top_z - 0.013) + held.nut_pad_bottom + gripper.pad_tip_nut_flat
+        s_pre = np.array([seat_xyz[0], seat_xyz[1], top_z + 0.045 + gripper.pad_tip_nut_flat])
         clearance = seat_clearance(held.model, seat_id)
         return {
             "kind": "nut", "rot": rot, "des_y_yaw": des_y_yaw, "flat_normal_yaw": flat_normal_yaw, "wrist_up": False,
             "s_pre": s_pre, "s_end": np.array([seat_xyz[0], seat_xyz[1], s_end_z]), "grip": 0.0,
             "s_transit": np.array([seat_xyz[0], seat_xyz[1], 0.295]), "g_release": 0.80,
             "clearance": clearance, "chamfer": float(sg["chamfer"]), "stall_lag": 0.0055, "stall_margin": 0.004,
-            "seat_xyz": seat_xyz, "fyaw": fyaw, "pad_tip": PAD_TIP_NUT_FLAT,
-            "tap_z": floor_z + nut["thickness"] + 0.0009 + PAD_TIP_CLOSED, "top_z": top_z,
+            "seat_xyz": seat_xyz, "fyaw": fyaw, "pad_tip": gripper.pad_tip_nut_flat,
+            "tap_z": floor_z + nut["thickness"] + 0.0009 + gripper.pad_tip_closed, "top_z": top_z,
             "xy_tol": max(self.tol.xy_floor, 0.5 * clearance + 0.0005),
         }
 
     # ---------------------------------------------------------------- motion
-    def _approach(self, p: dict) -> Iterator[StepCommand]:
+    def _approach(self, p: dict, held: HeldPart, fixture_xy: np.ndarray) -> Iterator[StepCommand]:
         c = self.c
         if p["kind"] == "bolt":
-            q_ins = c.ik.solve(p["s_end"], p["rot"], c.q_target, wrist_up=True).q
-            q_pre = c.ik.solve(p["s_pre"], p["rot"], q_ins, wrist_up=True).q
-            q_tr = c.ik.solve(p["s_transit"], p["rot"], q_pre, wrist_up=True).q
-            q_cur = c.q_target.copy()
-            if q_cur[4] * q_tr[4] < 0.0:                    # flip of wrist_2 sign: go through an elevated mid pose
-                q_mid = 0.5 * (q_cur + q_tr)
-                q_mid[1] = min(float(q_mid[1]), -1.55)
-                q_mid[2] = min(float(q_mid[2]), 1.75)
-                yield from c._move_joint(q_mid, 0.0, settle=0)
-            yield from c._move_joint(q_tr, 0.0, settle=2)
+            p["s_transit"] = yield from c._execute_bolt_transfer(
+                held.model, p["seat_id"], fixture_xy, p["fyaw"], p["s_pre"], p["s_end"], p["rot"], p["part_center"],
+            )
             yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3, wrist_up=True)
         else:
             yield from c._move_cartesian(p["s_transit"], p["rot"], 0.0, pos_speed=0.025, rot_speed=0.16, settle=2)
@@ -233,7 +232,7 @@ class PlacementFinisher:
             off = p["rot"] @ np.array([held.d_along, 0.0, z_s_held])
             exp_c = p["s_pre"] + off
         else:
-            exp_c = p["s_pre"] + np.array([0.0, 0.0, -(PAD_TIP_NUT_FLAT + held.nut_pad_bottom)])
+            exp_c = p["s_pre"] + np.array([0.0, 0.0, -(p["pad_tip"] + held.nut_pad_bottom)])
         yield c._emit_hold(0.0, want_vision=True)
         yield c._emit_hold(0.0, want_vision=True)
         yield c._emit_hold(0.0, want_vision=False)
@@ -373,7 +372,8 @@ class PlacementFinisher:
             yield from c._move_cartesian(p["s_transit"], p["rot"], p["g_release"], pos_speed=0.025, settle=1, wrist_up=True)
         else:
             cur, _ = fk_pose(c.q_target)
-            s_clear = np.array([p["seat_xyz"][0], p["seat_xyz"][1], p["top_z"] + 0.042 + PAD_TIP_CLOSED])
+            s_clear = np.array([p["seat_xyz"][0], p["seat_xyz"][1],
+                                p["top_z"] + 0.042 + active_embodiment.get().gripper.pad_tip_closed])
             yield from c._move_cartesian(s_clear, p["rot"], p["g_release"], pos_speed=0.024, settle=1)
             yield from c._grip_hold(0.0, steps=10, early_stop=True)
             s_tap = np.array([p["seat_xyz"][0], p["seat_xyz"][1], p["tap_z"]])    # blunt-finger press of a perched nut

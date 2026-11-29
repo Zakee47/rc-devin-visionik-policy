@@ -62,6 +62,28 @@ PAD_TIP_NUT_EDGE = 0.1372
 PAD_TIP_WASHER = 0.1329
 PAD_HALF_WIDTH_X = 0.0135
 
+
+@dataclass(frozen=True)
+class GripperGeometry:
+    model: str = "robotiq_2f140"
+    pad_tip_closed: float = PAD_TIP_CLOSED
+    pad_tip_bolt_m16: float = PAD_TIP_BOLT_M16
+    pad_tip_bolt_m24: float = PAD_TIP_BOLT_M24
+    pad_tip_bolt_m30: float = PAD_TIP_BOLT_M30
+    pad_tip_nut_flat: float = PAD_TIP_NUT_FLAT
+    pad_tip_washer: float = PAD_TIP_WASHER
+    pad_half_width_x: float = PAD_HALF_WIDTH_X
+    insertion_pad_half_y: float = 0.012
+    held_bolt_offset_z: tuple[float, float] = (0.120, 0.138)
+    palm_bounds: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+        (-0.030, -0.058, -0.012), (0.030, 0.058, 0.064),
+    )
+    finger_root_z: float = 0.064
+    finger_outer_width: float = 0.016
+
+
+ROBOTIQ_2F140 = GripperGeometry()
+
 def quat_to_mat(q: np.ndarray) -> np.ndarray:
     """Convert unit quaternion (w, x, y, z) to 3x3 rotation matrix."""
     q = np.asarray(q, dtype=np.float64)
@@ -252,6 +274,8 @@ class Embodiment:
     wrist_fovy: float = V13.WRIST_CAMERA_FOVY
     housing_pos: tuple[float, ...] = V13.CAMERA_HOUSING_POS
     workspace_planes: tuple = tuple(V13.SAFETY_PLANES.items())
+    gripper: GripperGeometry = ROBOTIQ_2F140
+    bolt_transit_z: float = 0.275
     mount_rot: np.ndarray = field(init=False, repr=False)
     tool_to_site_pos: np.ndarray = field(init=False, repr=False)
     tool_to_site_rot: np.ndarray = field(init=False, repr=False)
