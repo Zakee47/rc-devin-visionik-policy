@@ -348,7 +348,7 @@ class VLMPolicy:
             goals = self._plan(obs, scene)
             self._ctrl = VLMEpisodeController(obs, goals)
             self._joint_servo = None
-        elif self._ctrl.want_vision or self._ctrl.scene is None:
+        elif (self._ctrl.want_vision and not self._ctrl.raw_vision_only) or self._ctrl.scene is None:
             scene = self._estimate(obs, for_planner=False)
         q_ref = self._ctrl.q_target.copy()
         proprio = obs.get("proprio") if isinstance(obs.get("proprio"), dict) else {}

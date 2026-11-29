@@ -29,10 +29,10 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from ..plan import washer_bolt_relation
+from ..plan import WasherBoltOp, washer_bolt_relation
 from ..washer_size import washer_size_enabled
 from . import v13_cell as V13  # v13 port
-from .kinematics import active_embodiment
+from .kinematics import active_embodiment, axis_angle_to_mat
 from .scene_interface import fixture_bolt_refit_requested
 from .washer_grasp import WASHER_GEOMETRY
 from .cad_pose import (
@@ -385,7 +385,8 @@ def _erode_mask(mask: np.ndarray, r: int) -> np.ndarray:
 # Analytical UR12e FK & Robot Self-Occlusion Mask
 # ==============================================================================
 
-def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np.ndarray, float]]:
+def _ur12e_capsules(proprio: dict[str, Any] | None, *, tight_fingertips: bool = False,
+                    h07_fingertips: bool = False) -> list[tuple[np.ndarray, np.ndarray, float]]:
     """Compute world-frame 3D capsules (p0, p1, radius) covering the UR12e + bracket + 2F-140."""
     if not proprio:
         return []
@@ -446,13 +447,19 @@ def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np
         # Two 2F-140 finger linkages + pads (opening along tool_mount ±x).
         g = float(proprio.get("gripper", 1.0))
         half_open = 0.015 + 0.064 * max(0.0, min(1.0, g))
+        gripper = embodiment.gripper
+        tip_radius = 0.032
+        if h07_fingertips:
+            tip_radius = gripper.insertion_pad_half_y
+        elif tight_fingertips:
+            tip_radius = math.hypot(gripper.pad_half_width_x, gripper.insertion_pad_half_y)
         for sgn in (-1.0, 1.0):
             # Linkage from palm to fingertip pad (generous radius covers linkage + bright pad tip)
             knuckle = p_t + R_t @ mount_point([sgn * (half_open + 0.025), 0.0, 0.145])
             tip = p_t + R_t @ mount_point([sgn * half_open, 0.0, 0.262])
             base_f = p_t + R_t @ mount_point([sgn * 0.034, 0.0, 0.095])
             capsules.append((base_f, knuckle, 0.032))
-            capsules.append((knuckle, tip, 0.032))
+            capsules.append((knuckle, tip, tip_radius))
     return capsules
 
 
@@ -1756,6 +1763,162 @@ def _score_cad_mesh_hypothesis(
     return float(np.mean(scores)) if scores else -1.0
 
 
+def _held_bolt_fit_acceptable(prior, measured, view_scores):
+    return float(np.linalg.norm(measured - prior)) <= .008 and min(view_scores) >= .48
+
+
+def _fit_held_bolt_pose(part, center, rotation, views):
+    if len(views) < 2:
+        return None
+    def pose(params):
+        r = axis_angle_to_mat(rotation[:, 1], params[3]) @ axis_angle_to_mat(rotation[:, 2], params[4])
+        return center + params[:3], r @ rotation
+
+    def scores(params):
+        pos, rot = pose(params)
+        return [_score_part_hypothesis(part, "held", pos, rot, [view], "light") for view in views]
+
+    params = np.zeros(5)
+    limits = np.array([.012, .012, .012, .16, .16])
+    best = np.mean(scores(params))
+    for m, rad in ((.004, .065), (.002, .032), (.001, .016)):
+        for _ in range(2):
+            for i, step in enumerate((m, m, m, rad, rad)):
+                for delta in (-step, step):
+                    candidate = params.copy()
+                    candidate[i] += delta
+                    if abs(candidate[i]) > limits[i]:
+                        continue
+                    score = np.mean(scores(candidate))
+                    if score > best:
+                        params, best = candidate, score
+    measured, orientation = pose(params)
+    if not _held_bolt_fit_acceptable(center, measured, scores(params)):
+        return None
+    return measured, orientation
+
+
+def _held_bolt_views(obs, cameras, fixture, part, center, rotation, background, capsules):
+    images = obs.get("images") or {}
+    views = []
+    for name in ("left", "right", "overhead"):
+        cam = cameras.get(name)
+        image = _decode_image(images.get(name))
+        if cam is None or image is None:
+            continue
+        robot = _project_capsules_mask(capsules, cam, pad_px=2)
+        raster = _rasterize_part_in_crop(part, center, rotation, cam, None, pad=0)
+        if raster is None:
+            continue
+        (x0, y0, x1, y1), solid, _ = raster
+        if (solid & ~robot[y0:y1, x0:x1]).sum() < 40:
+            continue
+        pad = int(math.ceil(.010 * cam.f / np.linalg.norm(cam.pos - center))) + 2
+        prior = np.zeros_like(robot)
+        prior[y0:y1, x0:x1] = solid
+        bbox = (max(0, x0 - pad), max(0, y0 - pad), min(cam.width, x1 + pad), min(cam.height, y1 + pad))
+        x0, y0, x1, y1 = bbox
+        _, ctx = _segment_view(image, cam, robot, fixture)
+        mask = ctx["is_light"] & _dilate_mask(prior, pad) & ~robot
+        previous = _decode_image(background.get(name))
+        if previous is not None and previous.shape == image.shape:
+            now = image[y0:y1, x0:x1].astype(np.int16)
+            before = previous[y0:y1, x0:x1].astype(np.int16)
+            changed = (np.abs(now - before).mean(axis=-1) > 17)
+            mask[y0:y1, x0:x1] &= _dilate_mask(changed, 1)
+        if mask.sum() >= 40:
+            views.append((cam, mask, robot, bbox, None))
+    return views
+
+
+def observe_held_bolt(obs, cameras, fixture, model, center, rotation, background):
+    part = KIT_PARTS.get(model)
+    if part is None or part.shape != "bolt":
+        return None
+    capsules = _ur12e_capsules(obs.get("proprio"), tight_fingertips=model == "bolt_m24x70")
+    views = _held_bolt_views(obs, cameras, fixture, part, center, rotation, background, capsules)
+    return _fit_held_bolt_pose(part, center, rotation, views)
+
+
+def _fit_h07_held_bolt_pose(part, center, rotation, views):
+    if not views:
+        return None
+    if len(views) == 1:
+        return _fit_held_bolt_xy(part, center, rotation, views)
+
+    def pose(params):
+        r = axis_angle_to_mat(rotation[:, 1], params[3]) @ axis_angle_to_mat(rotation[:, 2], params[4])
+        return center + params[:3], r @ rotation
+
+    def scores(params):
+        pos, rot = pose(params)
+        return [_score_part_hypothesis(part, "held", pos, rot, [view], "light") for view in views]
+
+    params = np.zeros(5)
+    limits = np.array([.012, .012, .012, .16, .16])
+    best = np.mean(scores(params))
+    for m, rad in ((.004, .065), (.002, .032), (.001, .016)):
+        for _ in range(2):
+            for i, step in enumerate((m, m, m, rad, rad)):
+                for delta in (-step, step):
+                    candidate = params.copy()
+                    candidate[i] += delta
+                    if abs(candidate[i]) > limits[i]:
+                        continue
+                    score = np.mean(scores(candidate))
+                    if score > best:
+                        params, best = candidate, score
+    if best < .48 or min(scores(params)) < .30:
+        return None
+    return pose(params)
+
+
+def _fit_held_bolt_xy(part, center, rotation, views):
+    offsets = sorted((x*x + y*y, x, y) for x in range(-6, 7) for y in range(-6, 7)
+                     if x*x + y*y <= 36)
+    best_score = -1.
+    best_offset = None
+    for norm_sq, x, y in offsets:
+        pos = center + np.array([x, y, 0.]) * .0005
+        score = _score_part_hypothesis(part, "held", pos, rotation, views, "light")
+        if score > best_score:
+            best_score, best_offset = score, (norm_sq, pos)
+    if best_offset is None or best_score < .55 or best_offset[0] > 16:
+        return None
+    return best_offset[1], rotation
+
+
+def observe_h07_held_bolt(obs, cameras, fixture, model, center, rotation, background):
+    part = KIT_PARTS.get(model)
+    if part is None or part.shape != "bolt":
+        return None
+    capsules = _ur12e_capsules(obs.get("proprio"), h07_fingertips=True)
+    views = _held_bolt_views(obs, cameras, fixture, part, center, rotation, background, capsules)
+    return _fit_h07_held_bolt_pose(part, center, rotation, views)
+
+
+def observe_washer_hole(images, cameras, model, center):
+    from .washer_seat import wrist_circle_center
+
+    if model not in WASHER_GEOMETRY:
+        return None
+    radius = WASHER_GEOMETRY[model][1] / 2
+    locations = []
+    for name in ("overhead", "left", "right"):
+        cam = cameras.get(name)
+        image = _decode_image(images.get(name))
+        if cam is None or image is None:
+            continue
+        xy = wrist_circle_center(image, cam, center, radius, inside_bright=False)
+        if xy is not None:
+            locations.append(xy)
+    if not locations:
+        return None
+    if any(np.linalg.norm(a - b) > .003 for i, a in enumerate(locations) for b in locations[i + 1:]):
+        return None
+    return np.mean(locations, axis=0)
+
+
 def _cad_candidate_pose(part: KitPart, R: np.ndarray) -> tuple[str, np.ndarray, float]:
     if part.shape == "bolt":
         axis = R[:, 0]
@@ -2687,6 +2850,92 @@ def _refit_relabeled_fixture_bolt(part, source, cams, view_ctxs, fixture_xyyaw):
         part["lean_face_normal"] = fit["lean_face_normal"]
 
 
+def _stack_extent_enabled(instruction, relation):
+    if os.environ.get("RC_WASHER_STACK_EXTENT", "1") != "1" or re.search(
+        r"\b(?:smaller|shorter|larger|longer|bigger)\b", instruction, re.I
+    ):
+        return False
+    if relation is not None:
+        return relation == (WasherBoltOp.BOLT_THROUGH_WASHER, None)
+    return bool(re.search(
+        r"\bwasher\s+(?:in|into|on|over)\s+the\s+(?:hole|bore)\b.*?"
+        r"\bthen\b.*?\bbolt\s+(?:in|into)\s+the\s+(?:hole|bore)\s+with\s+(?:the|that)\s+washer\b",
+        instruction, re.I,
+    ))
+
+
+def _refine_stack_identities(parts, classical, detections, camera, context, fixture_xyyaw):
+    from .part_det import _mask_contains_uv
+
+    for part in parts:
+        if part["shape"] != "washer" or part["pose"] != "lying":
+            continue
+        od = part.get("washer_table_od_m")
+        if od is None:
+            continue
+        sizes = sorted((abs(od - geometry[0]), model) for model, geometry in WASHER_GEOMETRY.items())
+        (error, model), (next_error, _) = sizes[:2]
+        if error <= .12 * WASHER_GEOMETRY[model][0] and next_error - error >= .004:
+            part["kind"] = model
+
+    proposals = []
+    for det in detections:
+        detected = KIT_PARTS.get(det.label)
+        if detected is None or detected.shape != "bolt" or det.score < .85:
+            continue
+        x0, y0, x1, y1 = det.bbox
+        if x0 == 0 or y0 == 0 or x1 == camera.width or y1 == camera.height:
+            continue
+        ys, xs = np.nonzero(det.mask)
+        if not len(xs):
+            continue
+        uv = x0 + float(xs.mean()), y0 + float(ys.mean())
+        hits = []
+        for i, part in enumerate(parts):
+            if part["shape"] not in ("bolt", "nut"):
+                continue
+            u, v, depth = (float(x[0]) for x in camera.project(np.asarray([part["position"]])))
+            if depth > .08 and _mask_contains_uv(det.mask, det.bbox, u, v):
+                hits.append((math.hypot(u - uv[0], v - uv[1]), i))
+        if hits:
+            distance, i = min(hits)
+            proposals.append((distance, i, det, uv))
+
+    used = set()
+    for _, i, det, uv in sorted(proposals, key=lambda item: item[0]):
+        if i in used:
+            continue
+        used.add(i)
+        part = parts[i]
+        original = classical[i]
+        if part["kind"] == original["kind"] == det.label:
+            continue
+        labels = {part["kind"], original["kind"], det.label} & KIT_PARTS.keys()
+        blob = Blob2D("right", "light", part["color"], det.mask, det.bbox, det.area,
+                      uv, np.zeros(3), 0., 0., False, 0., False, False)
+        fits = []
+        for label in sorted(labels):
+            fit = _fit_candidate_3d(np.asarray(part["position"]), "light", part["color"],
+                                    {"right": blob}, {"right": camera}, {"right": context},
+                                    fixture_xyyaw, part_id=label)
+            if fit is not None:
+                fits.append(fit)
+        fits.sort(key=lambda fit: fit["iou"], reverse=True)
+        if not fits:
+            continue
+        best = fits[0]
+        if best["shape"] != "bolt" or best["iou"] < .62 or len(fits) < 2 or best["iou"] - fits[1]["iou"] < .08:
+            continue
+        if best["kind"] == part["kind"] and part["pose"] == best["pose"] and original["shape"] == "bolt":
+            continue
+        if best["kind"] == original["kind"] and best["pose"] == original["pose"]:
+            part.update(kind=original["kind"], shape=original["shape"])
+        else:
+            part.update(kind=best["kind"], shape=best["shape"], pose=best["pose"],
+                        position=np.asarray(best["position"]).tolist(),
+                        axis=np.asarray(best["axis"]).tolist(), yaw=float(best["yaw"]))
+
+
 def estimate_scene(
     obs: dict[str, Any],
     *,
@@ -2728,7 +2977,9 @@ def estimate_scene(
     img_goal = _decode_image(obs.get("goal"))
     proprio = obs.get("proprio") or {}
     instruction = str(obs.get("instruction") or "")
-    washer_bolt = washer_bolt_relation(instruction) is not None
+    washer_relation = washer_bolt_relation(instruction)
+    washer_bolt = washer_relation is not None
+    stack_extent = _stack_extent_enabled(instruction, washer_relation)
     fixture_bolt_refit = fixture_bolt_refit_requested(instruction)
     refit_bolt = fixture_bolt_refit and use_part_det
     pose_sources = {}
@@ -3192,19 +3443,20 @@ def estimate_scene(
     part_det_stats: dict[str, Any] | None = None
     if use_part_det and os.environ.get("RC_PART_DET", "1") == "1":
         def _run_part_det() -> dict[str, Any]:
-            from .part_det import apply_part_detector
+            from .part_det import apply_part_detector, get_part_detector
 
             text = instruction.lower()
             washer_size = washer_size_enabled(instruction)
-            return apply_part_detector(
+            classical = [p.copy() for p in parts_out] if stack_extent else []
+            stats = apply_part_detector(
                 parts_out,
                 stereo_images,
                 cams,
                 blobs_per_view,
                 step=obs.get("step"),
                 episode_id=obs.get("episode_id"),
-                washer_size=washer_size or washer_bolt,
-                washer_refine=washer_bolt or (washer_size and bool(re.search(
+                washer_size=washer_size or washer_bolt or stack_extent,
+                washer_refine=washer_bolt or stack_extent or (washer_size and bool(re.search(
                     r"\b(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))"
                     r"(?:[ -]+washer\b| of (?:the )?(?:(?:both|two|three|\d+) )?washers\b)"
                     r"|\bwasher (?:that is|which is|that's) (?:the )?"
@@ -3212,6 +3464,15 @@ def estimate_scene(
                 wrist_image=img_wrist,
                 ensure_wrist_blobs=_ensure_wrist_segmented,
             )
+            if stack_extent and stats["enabled"] and parts_out and img_right is not None and "right" in cams:
+                detector = get_part_detector()
+                if detector is not None:
+                    detections = detector.predict_views_cached(
+                        {"right": img_right}, step=obs.get("step"), episode_id=obs.get("episode_id"),
+                    )
+                    _refine_stack_identities(parts_out, classical, detections.get("right", ()),
+                                             cams["right"], view_ctxs["right"], fixture_xyyaw)
+            return stats
 
         part_det_stats = _with_optimization("RC_PART_DET", _run_part_det, None)
         if refit_bolt and part_det_stats is not None:

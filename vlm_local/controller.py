@@ -23,6 +23,7 @@ from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLO
                                         matches_seat_size, select_target_part)
 from .classical.vision import _decode_image, _wrist_camera_from_proprio
 from .classical.washer_seat import MAX_SEAT_CORRECTION_M, wrist_circle_center
+from .fixture_q import FLAG as FIXTURE_Q_FLAG, bolt_seating_release, fixture_q_enabled
 from .plan import PlannedGoal, WasherBoltGoal, WasherBoltOp
 from .skills_v2 import PlacementV2Mixin
 
@@ -231,6 +232,11 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
         min_grip = self._min_grip_for_part(goal.part_model)
         relation_washer = isinstance(goal, WasherBoltGoal)
         thread_over_bolt = relation_washer and goal.operation == WasherBoltOp.WASHER_ON_BOLT
+        legacy_m33_grasp = (
+            relation_washer and goal.operation == WasherBoltOp.WASHER_OVER_BORE
+            and goal.part_model == "washer_m33" and goal.seat_id == "bore_m30"
+            and os.environ.get("RC_H07_INSERT", "1") == "1"
+        )
         tip = self._washer_bolt_destination(goal, {}) if thread_over_bolt else None
         for attempt in range(4):
             self.tracker.reset_part()
@@ -257,7 +263,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 continue
             mode = meta.get("mode", "flat")
             grasp = meta.get("washer_grasp") if relation_washer else None
-            if relation_washer and grasp is None:
+            if relation_washer and grasp is None and not legacy_m33_grasp:
                 return
             close = grasp.close if grasp is not None else 0.0
             if grasp is not None:
@@ -351,6 +357,15 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
         if len(set(seats)) < len(seats):  # two goals over one seat (washer then bolt) are order-sensitive: keep as planned
             return goals
         return sorted(goals, key=rank)
+
+    def _contact_descend_bolt(self, s_pre, s_ins, rot_insert, *, spiral=True) -> Iterator[StepCommand]:
+        yield from super()._contact_descend_bolt(s_pre, s_ins, rot_insert, spiral=spiral)
+        if fixture_q_enabled(self.obs, self.goals):
+            release = self._with_optimization(
+                FIXTURE_Q_FLAG, lambda: bolt_seating_release(self.proprio["gripper"]), (),
+            )
+            for grip in release:
+                yield self._emit_hold(grip)
 
     def _run_episode(self) -> Iterator[StepCommand]:
         self.goals = self._execution_order(self.goals)

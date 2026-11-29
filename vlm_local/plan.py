@@ -160,17 +160,28 @@ class HardcodedPlanner:
         return plan
 
 
-_REL_BOLT = r"(?:(?:the|a|that|this) )?(?:(?P<size>smaller|shorter|larger|longer) )?(?:(?:standing|upright|vertical) )?bolt\b"
-_BOLT_SIZE = re.compile(r"\b(smaller|shorter|larger|longer) bolt\b")
+_BOLT_COMPARATIVES = r"smaller|smallest|shorter|shortest|larger|largest|longer|longest|bigger|biggest"
+_BOLT_METRIC = r"m\d+(?:x\d+)?"
+_BOLT_POSE = r"(?:(?:standing|upright|vertical) )?"
+_REL_BOLT = (rf"(?:(?:the|a|that|this) )?{_BOLT_POSE}(?:(?P<size>{_BOLT_COMPARATIVES}|{_BOLT_METRIC})[ -])?"
+             rf"{_BOLT_POSE}bolt\b(?: (?P<post_size>{_BOLT_METRIC})\b)?")
+_BOLT_SIZE = re.compile(rf"\b{_REL_BOLT}")
+_WASHER_SIZE = re.compile(r"\b(m\d+)[ -]washer\b")
 _ON_BOLT = re.compile(
     rf"\bwasher (?:down )?(?:on|onto|over|around) {_REL_BOLT}(?!'s\b(?! shank\b))"
 )
 _BOLT_THROUGH = re.compile(
-    rf"\b{_REL_BOLT}(?: (?:in|into) [^,;.!?]*?\b(?:hole|bore))? through (?:(?:the|a|that) )?(?P<object>washer|it)\b"
+    rf"\b{_REL_BOLT}(?: (?:in|into) [^,;.!?]*?\b(?:hole|bore))? through (?:(?:the|a|that) )?"
+    r"(?:m\d+[ -])?(?P<object>washer|it)\b"
 )
 _WASHER_AT_BORE = re.compile(r"\bwasher (?:on|onto|over) [^,;.!?]*?\b(?:hole|bore)\b")
 _WASHER_UNDER_HEAD = re.compile(
     rf"\b{_REL_BOLT}[^,;.!?]*?\bwasher under (?:its|(?:the )?bolt's) head\b"
+)
+_WASHER_THEN_BOLT_IN_BORE = re.compile(
+    r"\bwasher (?:in|into) (?:the|a) (?:same |matching )?(?:hole|bore)\b[^.;!?]*?"
+    r"\b(?:(?P<size>smaller|shorter|larger|longer|m\d+(?:x\d+)?)[ -])?bolt (?:in|into) "
+    r"(?:the|its) (?:same |matching )?(?:hole|bore) (?:(?:with|through|on top of) (?:(?:the|that) washer|it)|on it)\b"
 )
 
 
@@ -178,17 +189,74 @@ def washer_bolt_relation(instruction: str) -> tuple[WasherBoltOp, str | None] | 
     if os.environ.get("RC_WASHER_BOLT", "1") != "1":
         return None
     text = " ".join(instruction.lower().replace("’", "'").split())
+    if match := _WASHER_THEN_BOLT_IN_BORE.search(text):
+        return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"]
     for match in _BOLT_THROUGH.finditer(text):
         before = text[:match.start()]
         washer_at_bore = _WASHER_AT_BORE.search(before)
         if match["object"] == "washer" or washer_at_bore:
-            antecedent = _BOLT_SIZE.search(before, washer_at_bore.start()) if washer_at_bore else None
-            return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"] or (antecedent.group(1) if antecedent else None)
+            antecedent = next((m["size"] or m["post_size"] for m in _BOLT_SIZE.finditer(
+                before, washer_at_bore.start()) if m["size"] or m["post_size"]), None) if washer_at_bore else None
+            return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"] or match["post_size"] or antecedent
     if match := _WASHER_UNDER_HEAD.search(text):
-        return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"]
+        return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"] or match["post_size"]
     if match := _ON_BOLT.search(text):
-        return WasherBoltOp.WASHER_ON_BOLT, match["size"]
+        return WasherBoltOp.WASHER_ON_BOLT, match["size"] or match["post_size"]
     return None
+
+
+def _bolt_bore(bolt: PartEstimate) -> str:
+    return f"bore_{bolt.raw_kind.removeprefix('bolt_').split('x')[0]}"
+
+
+def _washer_fits_bolt(washer: PartEstimate, bolt: PartEstimate, bore: str | None) -> bool:
+    outer, hole, _ = WASHER_GEOMETRY[washer.raw_kind]
+    geom = FASTENER_GEOM[bolt.raw_kind]
+    return geom["diameter"] < hole < geom["across_flats"] and (
+        bore is None or (bore in SEAT_LOCAL_GEOM and
+                         outer > SEAT_LOCAL_GEOM[bore]["diameter"] + 2 * SEAT_LOCAL_GEOM[bore]["chamfer"])
+    )
+
+
+def _resolve_washer_bolt_pair(
+    bolts: list[tuple[str, PartEstimate]],
+    washers: list[tuple[str, PartEstimate]],
+    seats: dict[str, np.ndarray],
+    *,
+    on_bolt: bool,
+) -> tuple[tuple[str, PartEstimate], tuple[str, PartEstimate]] | None:
+    distinct_bolts: list[tuple[str, PartEstimate]] = []
+    for bolt_id, bolt in sorted(bolts, key=lambda candidate: -candidate[1].confidence):
+        if not any(bolt.raw_kind == other.raw_kind and
+                   np.linalg.norm(bolt.position[:2] - other.position[:2]) <= .03
+                   for _, other in distinct_bolts):
+            distinct_bolts.append((bolt_id, bolt))
+    pairs = []
+    for bolt_id, bolt in distinct_bolts:
+        bore = None if on_bolt else _bolt_bore(bolt)
+        if bore is not None and bore not in seats:
+            continue
+        for washer_id, washer in washers:
+            if _washer_fits_bolt(washer, bolt, bore):
+                clearance = WASHER_GEOMETRY[washer.raw_kind][1] - FASTENER_GEOM[bolt.raw_kind]["diameter"]
+                nominal_match = washer.raw_kind == _bolt_bore(bolt).replace("bore_", "washer_")
+                confidence = (-(washer.confidence + bolt.confidence), -bolt.confidence, -washer.confidence)
+                target = bolt.position if on_bolt else seats[bore]
+                distance = np.linalg.norm(washer.position[:2] - target[:2])
+                pair_distance = np.linalg.norm(washer.position[:2] - bolt.position[:2])
+                pairs.append((clearance, nominal_match, confidence, distance, pair_distance,
+                              (bolt_id, bolt), (washer_id, washer)))
+    if not pairs:
+        return None
+    single_washer = len({pair[-1][0] for pair in pairs}) == 1
+
+    def rank(pair):
+        clearance, nominal_match, confidence, distance, pair_distance, _, _ = pair
+        if single_washer:
+            return clearance, *confidence, pair_distance
+        return not nominal_match, *confidence, clearance, distance, pair_distance
+
+    return min(pairs, key=rank)[-2:]
 
 
 def plan_washer_bolt(ctx: PlanContext) -> Plan | None:
@@ -197,29 +265,42 @@ def plan_washer_bolt(ctx: PlanContext) -> Plan | None:
         return None
     operation, size = parsed
     on_bolt = operation == WasherBoltOp.WASHER_ON_BOLT
+    resolve_pairs = on_bolt or os.environ.get("RC_H07_BOLT_RESOLVE", "1") == "1"
     bolts = [(pid, p) for pid, p in ctx.ids.items()
              if p.kind == "bolt" and p.raw_kind in FASTENER_GEOM and p.confidence >= .25
              and p.extra.get("pose_source") != "unavailable" and (not on_bolt or p.pose_hint == "standing")]
     if size is not None and bolts:
-        rank = max if size in ("larger", "longer") else min
-        key = "length" if size in ("shorter", "longer") else "diameter"
-        expected = rank(FASTENER_GEOM[p.raw_kind][key] for _, p in bolts)
-        bolts = [(pid, p) for pid, p in bolts if FASTENER_GEOM[p.raw_kind][key] == expected]
+        if size.startswith("m"):
+            bolts = [(pid, p) for pid, p in bolts if size in (
+                p.raw_kind.removeprefix("bolt_"), _bolt_bore(p).removeprefix("bore_"),
+            )]
+        else:
+            rank = max if size in ("larger", "largest", "longer", "longest", "bigger", "biggest") else min
+            key = "length" if size in ("shorter", "shortest", "longer", "longest") else "diameter"
+            expected = rank(FASTENER_GEOM[p.raw_kind][key] for _, p in bolts)
+            bolts = [(pid, p) for pid, p in bolts if FASTENER_GEOM[p.raw_kind][key] == expected]
     plan = Plan([], source="washer-bolt")
-    if len(bolts) != 1:
-        plan.problems.append("expected one grounded reference bolt")
-        return plan
-    bolt_id, bolt = bolts[0]
-    geom = FASTENER_GEOM[bolt.raw_kind]
-    seat = f"bore_{bolt.raw_kind.removeprefix('bolt_').split('x')[0]}"
     washers = [(pid, p) for pid, p in ctx.ids.items()
                if p.kind == "washer" and p.raw_kind in WASHER_GEOMETRY and p.pose_hint == "lying"
                and p.confidence >= .25 and p.extra.get("pose_source") != "unavailable"]
-    washers = [(pid, p) for pid, p in washers
-               if geom["diameter"] < WASHER_GEOMETRY[p.raw_kind][1] < geom["across_flats"]
-               and (on_bolt or (seat in SEAT_LOCAL_GEOM and WASHER_GEOMETRY[p.raw_kind][0] >
-                               SEAT_LOCAL_GEOM[seat]["diameter"] + 2 * SEAT_LOCAL_GEOM[seat]["chamfer"]))]
+    if resolve_pairs and (size_match := _WASHER_SIZE.search(ctx.instruction.lower())):
+        washers = [(pid, p) for pid, p in washers if p.raw_kind == f"washer_{size_match[1]}"]
+    if resolve_pairs and (len(bolts) > 1 or (len(washers) > 1 and size is None)):
+        pair = _resolve_washer_bolt_pair(bolts, washers, ctx.scene.seats if ctx.scene is not None else {}, on_bolt=on_bolt)
+        if pair is None:
+            return None
+        bolts, washers = [pair[0]], [pair[1]]
+    if len(bolts) != 1:
+        if resolve_pairs:
+            return None
+        plan.problems.append("expected one grounded reference bolt")
+        return plan
+    bolt_id, bolt = bolts[0]
+    seat = _bolt_bore(bolt)
+    washers = [(pid, p) for pid, p in washers if _washer_fits_bolt(p, bolt, None if on_bolt else seat)]
     if not washers or (not on_bolt and (ctx.scene is None or seat not in ctx.scene.seats)):
+        if resolve_pairs:
+            return None
         plan.problems.append("no compatible perceived washer or bore")
         return plan
     target_xy = bolt.position[:2] if on_bolt else ctx.scene.seats[seat][:2]

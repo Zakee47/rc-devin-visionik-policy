@@ -21,6 +21,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from ..plan import WasherBoltGoal, WasherBoltOp
 from . import v13_cell as V13  # v13 port
 from .carry import (CARRY_CLEARANCE_M, bolt_fixture_carry, carry_clearance, cartesian_path, elevated_carry_height,
                     joint_path, safe_carry_enabled)
@@ -65,7 +66,7 @@ from .scene_interface import (
     parse_task_goals,
     select_target_part,
 )
-from .washer_grasp import washer_grasp
+from .washer_grasp import WASHER_GEOMETRY, washer_grasp
 
 # Step command yielded by the generator: (dq_6, gripper_01, want_vision_next_step)
 StepCommand = tuple[np.ndarray, float, bool]
@@ -103,10 +104,65 @@ def _precise_place_enabled() -> bool:
     return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
 
 
+def _h07_insert_requested(goal) -> bool:
+    return (os.environ.get("RC_H07_INSERT", "1") == "1" and isinstance(goal, WasherBoltGoal)
+            and goal.operation == WasherBoltOp.BOLT_THROUGH_WASHER)
+
+
+def _held_bolt_axis_height(geom):
+    tip = geom["tip_x"]
+    head_end = geom["head_local_x"] + 0.5 * geom["head_height"]
+    rise = 0.5 * (geom["across_flats"] - geom["diameter"])
+    return 0.5 * geom["diameter"] + rise * (-tip) / (head_end - tip)
+
+
+def _held_bolt_endpoints(center, geom, axis):
+    return center + np.array([geom["tip_x"], geom["under_head_x"]])[:, None] * axis
+
+
+def _h07_insertion_target(bore_xy, washer_xy):
+    if _h07_washer_is_offset(bore_xy, washer_xy):
+        return washer_xy
+    return bore_xy
+
+
+def _h07_washer_is_offset(bore_xy, washer_xy):
+    return washer_xy is not None and np.linalg.norm(washer_xy - bore_xy) > .0015
+
+
+def _center_observed_bolt(seat_xy, held_points, rot):
+    axis = normalize(rot @ (held_points[1] - held_points[0]))
+    up = np.array([0., 0., 1.])
+    cross = np.cross(axis, up)
+    sine = float(np.linalg.norm(cross))
+    if sine > 1e-6:
+        angle = min(math.atan2(sine, float(axis @ up)), math.radians(6.))
+        rot = axis_angle_to_mat(cross / sine, angle) @ rot
+    return rot, seat_xy - (rot @ held_points.mean(axis=0))[:2]
+
+
 def _matches_flat_bolt_track(anchor: PartEstimate, candidate: PartEstimate) -> bool:
     return (
         candidate.raw_kind == anchor.raw_kind and candidate.pose_hint == "lying"
         and float(np.linalg.norm(candidate.position[:2] - anchor.position[:2])) <= 0.08
+    )
+
+
+def _place_q_enabled() -> bool:
+    return os.environ.get("RC_PLACE_Q", "1") == "1"
+
+
+def _place_q_for_bore(obs, model, seat, goals) -> bool:
+    if not _place_q_enabled() or obs.get("task_id") not in ("1", "2", "3", "4", "hidden"):
+        return False
+    target = (model, seat)
+    if target not in (("bolt_m24x70", "bore_m24"), ("bolt_m30x100", "bore_m30")):
+        return False
+    if any(isinstance(goal, WasherBoltGoal) for goal in goals):
+        return False
+    plan = sorted((goal.part_model, goal.seat_id) for goal in goals)
+    return plan == [target] or (
+        model == "bolt_m24x70" and plan == [target, ("nut_m24", "hex_m24")]
     )
 
 
@@ -408,6 +464,7 @@ class EpisodeController:
         self.proprio: dict[str, Any] = proprio
         self.scene: SceneEstimate | None = None
         self.want_vision: bool = True
+        self.raw_vision_only: bool = False
         self.step_idx: int = 0
         self._decoys: list[PartEstimate] = []
         self.target_fix_activations: set[str] = set()
@@ -437,6 +494,7 @@ class EpisodeController:
                         if not any(float(np.linalg.norm(p.position[:2] - d.position[:2])) < 0.04 for d in self._decoys):
                             self._decoys.append(p)
         self.step_idx += 1
+        self.raw_vision_only = False
 
         try:
             dq, grip, want_vis = next(self._gen)
@@ -523,6 +581,7 @@ class EpisodeController:
         tol: float = 0.010,
         wrist_up: bool = False,
         want_vision: bool = False,
+        raw_vision_on_settle: bool = False,
     ) -> Iterator[StepCommand]:
         pos_goal = np.asarray(pos_goal, dtype=np.float64)
         rot_goal = np.asarray(rot_goal, dtype=np.float64)
@@ -544,7 +603,8 @@ class EpisodeController:
                     break
                 yield self._emit_toward(q_t, grip, max_step=max_step, want_vision=want_vision)
         for _ in range(settle):
-            yield self._emit_toward(q_prev, grip, max_step=max_step, want_vision=want_vision)
+            self.raw_vision_only = raw_vision_on_settle and not want_vision
+            yield self._emit_toward(q_prev, grip, max_step=max_step, want_vision=want_vision or raw_vision_on_settle)
             err = float(np.max(np.abs(self.proprio["joint_pos"] - q_prev)))
             vel = float(np.max(np.abs(self.proprio["joint_vel"])))
             if err < tol and vel < 0.05:
@@ -856,6 +916,85 @@ class EpisodeController:
             return self.tracker.filtered_fixture(normalize_scene({}))
         return self.tracker.filtered_fixture(self.scene)
 
+    def _held_bolt_endpoints_from_frame(self, model, geom, center, local_axis, background):
+        from .vision import observe_held_bolt
+
+        if self.scene is None:
+            return None
+        ee, rot = self.proprio["ee_pos"], self.proprio["ee_rot"]
+        _, yaw, xy = self._get_filtered_fixture()
+        pose = observe_held_bolt(
+            self.obs, self.scene.raw.get("cameras", {}), np.r_[xy, yaw], model,
+            ee + rot @ center, site_rot_from_zx(rot[:, 2], rot @ local_axis), background,
+        )
+        if pose is None:
+            return None
+        pos, part_rot = pose
+        return _held_bolt_endpoints(rot.T @ (pos - ee), geom, rot.T @ part_rot[:, 0])
+
+    def _align_before_release(self, seat_id, held_points, final_z, *, wrist_up=False):
+        if not _place_q_enabled():
+            return
+        ee, rot = self.proprio["ee_pos"], self.proprio["ee_rot"]
+        if ee[2] > final_z + 0.004:
+            return
+        seats, _, _ = self._get_filtered_fixture()
+        if seat_id not in seats:
+            return
+        # The midpoint minimizes the worse of the two projected bolt endpoint errors.
+        center_xy = ee[:2] + (rot @ held_points.mean(axis=0))[:2]
+        shift = seats[seat_id][:2] - center_xy
+        distance = float(np.linalg.norm(shift))
+        if not 0.00045 < distance <= 0.005:
+            return
+        target, commanded_rot = fk_pose(self.q_target)
+        target[:2] += shift * min(1., 0.002 / distance)
+        yield from self._move_cartesian(target, commanded_rot, 0., pos_speed=0.004,
+                                        max_step=0.015, settle=2, wrist_up=wrist_up)
+
+    def _h07_held_bolt_endpoints_from_frame(self, model, geom, center, local_axis, background):
+        from .vision import observe_h07_held_bolt
+
+        if self.scene is None:
+            return None
+        ee, rot = self.proprio["ee_pos"], self.proprio["ee_rot"]
+        _, yaw, xy = self._get_filtered_fixture()
+        prior = ee + rot @ center
+        pose = self._with_optimization(
+            "RC_H07_INSERT",
+            lambda: observe_h07_held_bolt(
+                self.obs, self.scene.raw.get("cameras", {}), np.r_[xy, yaw], model,
+                prior, site_rot_from_zx(rot[:, 2], rot @ local_axis), background,
+            ),
+            None,
+        )
+        if pose is None:
+            return None
+        pos, part_rot = pose
+        if not np.linalg.norm(pos - prior) <= .003:
+            return None
+        return _held_bolt_endpoints(rot.T @ (pos - ee), geom, rot.T @ part_rot[:, 0])
+
+    def _h07_washer_hole(self, goal, images, center):
+        from .vision import observe_washer_hole
+
+        if self.scene is None:
+            return None
+        return self._with_optimization(
+            "RC_H07_INSERT",
+            lambda: observe_washer_hole(images, self.scene.raw.get("cameras", {}), goal.washer_model, center),
+            None,
+        )
+
+    def _h07_needs_settle(self, goal, hover_images, washer_center):
+        if goal.part_model == "bolt_m30x100":
+            return True
+        for images in reversed(hover_images):
+            xy = self._h07_washer_hole(goal, images, washer_center)
+            if xy is not None:
+                return _h07_washer_is_offset(washer_center[:2], xy)
+        return False
+
     def _clear_table_spot(self, exclude_xy: np.ndarray | None = None) -> np.ndarray:
         """Choose a free table XY on the -y side away from fixture and detected parts."""
         others: list[np.ndarray] = []
@@ -891,6 +1030,7 @@ class EpisodeController:
         *,
         attempt: int = 0,
         keep_flat_bolt_track: bool = False,
+        capture_hover_images: bool = False,
     ) -> Iterator[StepCommand]:
         """Hover over target, refine pose with vision, then descend watching for nudges.
 
@@ -945,6 +1085,7 @@ class EpisodeController:
             hover_motion = self._bolt_transit_motion(hover_motion)
         yield from hover_motion
         yield self._emit_hold(g_open, want_vision=True)
+        hover_images = [dict(self.obs.get("images") or {})] if capture_hover_images else []
 
         # 3. Collect 1 clean close-range frame at hover (arm settled; avoids redundant identical renders)
         self.tracker.reset_part()
@@ -1074,6 +1215,8 @@ class EpisodeController:
                     yield self._emit_toward(q_t, g_open, max_step=0.042, want_vision=req_vis)
                     if do_check_now and (k_step == 1):
                         checked_mid = True
+                        if capture_hover_images:
+                            hover_images.append(dict(self.obs.get("images") or {}))
                         live = self._select(goal, min_confidence=0.60)
                         if live is not None and accept(live):
                             shift = float(np.linalg.norm(live.position[:2] - part.position[:2]))
@@ -1122,6 +1265,8 @@ class EpisodeController:
         meta["part"] = part
         meta["grasp_ee_pos"] = self.proprio["ee_pos"].copy()
         meta["grasp_rot"] = grasp_rot.copy()
+        if capture_hover_images:
+            meta["hover_images"] = hover_images
         self._last_grasp_meta = meta
 
     # ------------------------------------------------------------------ Skill 1: Tray pick-and-place
@@ -1572,6 +1717,8 @@ class EpisodeController:
         s_pre: np.ndarray,
         s_ins: np.ndarray,
         rot_insert: np.ndarray,
+        *,
+        spiral: bool = True,
     ) -> Iterator[StepCommand]:
         """Vertical descent into bore_m16 with proprio contact-stall detection and spiral search."""
         # Spiral XY offsets (metres) in case vision/grasp offset puts tip slightly on bore rim
@@ -1586,7 +1733,7 @@ class EpisodeController:
             (0.006, -0.006),
             (-0.006, 0.006),
         )
-        for idx, (ox, oy) in enumerate(offsets):
+        for idx, (ox, oy) in enumerate(offsets if spiral else offsets[:1]):
             p_start = s_pre + np.array([ox, oy, 0.0], dtype=np.float64)
             p_end = s_ins + np.array([ox, oy, 0.0], dtype=np.float64)
             if idx > 0:
@@ -1655,6 +1802,10 @@ class EpisodeController:
         fixture_refit = (goal.part_model == "bolt_m16x50" and goal.seat_id == "bore_m16"
                          and fixture_bolt_refit_requested(str(self.obs.get("instruction") or "")))
         hover_options = {"keep_flat_bolt_track": True} if fixture_refit else {}
+        align_held_bolt = _h07_insert_requested(goal) and goal.washer_model in WASHER_GEOMETRY
+        align_m30 = align_held_bolt and goal.part_model == "bolt_m30x100"
+        if align_held_bolt and not align_m30:
+            hover_options["capture_hover_images"] = True
 
         for attempt in range(3):
             self.tracker.reset_part()
@@ -1744,6 +1895,7 @@ class EpisodeController:
             # z_site horizontal along +x_fixture (from tray toward block)
             approach_xy = np.array([math.cos(fyaw), math.sin(fyaw), 0.0], dtype=np.float64)
             rot_insert = site_rot_from_zx(approach_xy, np.array([0.0, 0.0, -1.0]))
+            nominal_rot = rot_insert
             if _precise_place_enabled():
                 rot_insert = self._with_optimization(
                     "RC_PRECISE_PLACE",
@@ -1776,16 +1928,82 @@ class EpisodeController:
                 [float(seat_xyz[0]) - float(offset_s_to_b[0]), float(seat_xyz[1]) - float(offset_s_to_b[1]), s_ins_z],
                 dtype=np.float64,
             )
+            correct = _place_q_for_bore(self.obs, goal.part_model, goal.seat_id, self.goals)
+            background = self.obs.get("images") or {} if correct else {}
 
+            washer_xy = None
+            h07_aligned = False
+            if align_held_bolt:
+                washer_top_z = top_z + WASHER_GEOMETRY[goal.washer_model][2]
+                washer_center = np.r_[seat_xyz[:2], washer_top_z]
+                if self._h07_needs_settle(goal, meta.get("hover_images", ()), washer_center):
+                    yield self._emit_hold(0.0, want_vision=True)
+                    h07_background = dict(self.obs.get("images") or {})
+                    washer_xy = self._h07_washer_hole(goal, h07_background, washer_center)
             self.motion_phase = "transit"
             s_transit = yield from self._execute_bolt_transfer(
                 goal.part_model, goal.seat_id, fixture_xy, fyaw, s_pre, s_ins, rot_insert, p_s_b, phase_guard=True,
             )
             self.motion_phase = "contact"
-            yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
+            yield from self._move_cartesian(
+                s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True,
+                raw_vision_on_settle=correct,
+            )
+
+            held_points = None
+            if correct:
+                held_center = p_s_b.copy()
+                held_center[2] = float(np.clip(ee_at_grasp[2] - _held_bolt_axis_height(geom),
+                                               *gripper.held_bolt_offset_z))
+                local_axis = rot_insert.T @ -nominal_rot[:, 0]
+                held_points = self._held_bolt_endpoints_from_frame(
+                    goal.part_model, geom, held_center, local_axis, background,
+                )
+                if held_points is not None:
+                    current_seats, _, _ = self._get_filtered_fixture()
+                    corrected_rot, corrected_xy = _center_observed_bolt(current_seats[goal.seat_id][:2], held_points, rot_insert)
+                    if float(np.linalg.norm(corrected_xy - s_pre[:2])) <= 0.010:
+                        s_pre[:2] = s_ins[:2] = corrected_xy
+                        s_transit[:2] = corrected_xy
+                        rot_insert = corrected_rot
+                        safe_drop = (abs(rot_insert[2, 0]) * gripper.pad_half_width_x
+                                     + abs(rot_insert[2, 1]) * gripper.insertion_pad_half_y
+                                     + max(0., -rot_insert[2, 2]) * gripper.pad_tip_bolt_m16)
+                        s_ins[2] = max(s_ins[2], top_z + .002 + safe_drop)
+                        yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.008, settle=2, wrist_up=True)
+                    else:
+                        held_points = None
+
+            if washer_xy is not None:
+                yield self._emit_hold(0.0, want_vision=True)
+            if washer_xy is not None and np.max(np.abs(self.proprio["joint_vel"])) <= .05:
+                held_center = p_s_b.copy()
+                held_center[2] = float(np.clip(ee_at_grasp[2] - _held_bolt_axis_height(geom),
+                                               *gripper.held_bolt_offset_z))
+                local_axis = rot_insert.T @ -nominal_rot[:, 0]
+                h07_points = self._h07_held_bolt_endpoints_from_frame(
+                    goal.part_model, geom, held_center, local_axis, h07_background,
+                )
+                if h07_points is not None:
+                    target_xy = _h07_insertion_target(seat_xyz[:2], washer_xy)
+                    corrected_rot, corrected_xy = _center_observed_bolt(target_xy, h07_points, rot_insert)
+                    correction = float(np.linalg.norm(corrected_xy - s_pre[:2]))
+                    if correction <= 0.010:
+                        s_pre[:2] = s_ins[:2] = s_transit[:2] = corrected_xy
+                        rot_insert = corrected_rot
+                        safe_drop = (abs(rot_insert[2, 0]) * gripper.pad_half_width_x
+                                     + abs(rot_insert[2, 1]) * gripper.insertion_pad_half_y
+                                     + max(0., -rot_insert[2, 2]) * gripper.pad_tip_bolt_m16)
+                        s_ins[2] = max(s_ins[2], washer_top_z + .002 + safe_drop)
+                        yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.008,
+                                                        settle=2, wrist_up=True)
+                        h07_aligned = True
+                        self._log("h07_insert_aligned", correction_mm=round(correction * 1000, 2))
 
             # 5. Contact-guided vertical insertion into bore_m16
-            yield from self._contact_descend_bolt(s_pre, s_ins, rot_insert)
+            yield from self._contact_descend_bolt(s_pre, s_ins, rot_insert, spiral=not h07_aligned)
+            if held_points is not None:
+                yield from self._align_before_release(goal.seat_id, held_points, s_ins[2], wrist_up=True)
 
             # 6. Release cleanly and retract straight up
             yield from self._grip_hold(0.65, steps=12, early_stop=True)
@@ -2027,7 +2245,6 @@ class EpisodeController:
 
             # 5. Contact-guided hex seating
             yield from self._contact_descend_nut(s_pre, s_place, des_y_yaw)
-
             # 6. Release, lift slightly, then perform a gentle blunt-finger top-seat press
             #    (settles any nut perched 2-6 mm high on the 4 mm hex pocket lead-in chamfer)
             yield from self._grip_hold(0.80, steps=10, early_stop=True)

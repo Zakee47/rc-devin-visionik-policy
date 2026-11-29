@@ -17,6 +17,7 @@ from .classical.kinematics import active_embodiment, closest_hex_yaw, fk_pose, s
 from .classical.planner import StepCommand
 from .classical.scene_interface import FASTENER_GEOM, SEAT_LOCAL_GEOM
 from .finisher import (HeldPart, PlacementFinisher, bolt_axis_height_when_lying, bolt_grasp_d_along, bolt_pad_tip)
+from .fixture_q import FixtureNutFinisher, fixture_q_enabled
 
 PLACEMENT_V2 = os.environ.get("PLACEMENT_V2", "1") not in ("0", "", "false", "False")
 PLACEMENT_V2_BOLT = os.environ.get("PLACEMENT_V2_BOLT", "0") not in ("0", "", "false", "False")  # default OFF: the v2 bolt path regressed M24 (see the model card); the old bolt skill is used
@@ -156,7 +157,11 @@ class PlacementV2Mixin:
                 continue
             held = HeldPart(model=model, kind="nut", ee_at_grasp=np.asarray(meta["grasp_ee_pos"], float),
                             nut_pad_bottom=float(meta["pad_bottom"]))
-            res = yield from PlacementFinisher(self).finish(held, goal.seat_id, goal)
+            finisher = (
+                FixtureNutFinisher if held.model == "nut_m30" and fixture_q_enabled(self.obs, self.goals)
+                else PlacementFinisher
+            )
+            res = yield from finisher(self).finish(held, goal.seat_id, goal)
             self._log("finish", goal=getattr(goal, "goal_id", "?"), ok=res.ok, why=res.reason)
             self.finisher_results.append((getattr(goal, "goal_id", "?"), res))
             placements += 1

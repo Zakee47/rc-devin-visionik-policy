@@ -11,6 +11,7 @@ _PIXELS_PER_M = 8000
 
 def wrist_circle_center(
     image: np.ndarray, camera: Camera, prior: np.ndarray, radius: float,
+    *, inside_bright: bool = True,
 ) -> np.ndarray | None:
     half = int(np.ceil((radius + MAX_SEAT_CORRECTION_M + .002) * _PIXELS_PER_M))
     offsets = np.arange(-half, half + 1) / _PIXELS_PER_M
@@ -34,7 +35,7 @@ def wrist_circle_center(
         return planar[sample[..., 1], sample[..., 0]]
 
     inner, outer = samples(radius - .0008), samples(radius + .0008)
-    contrast = inner - outer
+    contrast = inner - outer if inside_bright else outer - inner
     supported_quadrants = np.sum(np.mean((contrast > 12).reshape(-1, 4, 12), axis=2) >= .35, axis=1)
     best = np.where(supported_quadrants >= 3, np.mean(np.clip(contrast, 0, 55), axis=1), 0)
     index = int(np.argmax(best))

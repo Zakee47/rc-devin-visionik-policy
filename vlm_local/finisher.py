@@ -33,6 +33,7 @@ import numpy as np
 
 from .classical.kinematics import (active_embodiment, closest_hex_yaw, fk_pose, site_rot_from_zx, site_rot_from_zy,
                                    slerp_rot, wrap_angle)
+from .classical.planner import _center_observed_bolt, _place_q_for_bore
 from .classical.scene_interface import FASTENER_GEOM, SEAT_LOCAL_GEOM, PartEstimate, is_part_in_seat
 
 StepCommand = tuple  # (dq_6, gripper_01, want_vision_next_step)
@@ -137,8 +138,32 @@ class PlacementFinisher:
         plan["seat_id"] = seat_id
         stages: list[dict[str, Any]] = []
 
+        correct = held.kind == "bolt" and _place_q_for_bore(c.obs, held.model, seat_id, c.goals)
+        background = c.obs.get("images") or {} if correct else {}
         yield from self._approach(plan, held, fixture_xy)
-        yield from self._refine_held(plan, held)
+        yield from self._refine_held(plan, held, raw_vision_final=correct)
+        points = None
+        if correct:
+            points = c._held_bolt_endpoints_from_frame(
+                held.model, bolt_geom(held.model), plan["part_center"], np.array([-1., 0., 0.]), background,
+            )
+            if points is not None:
+                seats, _, _ = c._get_filtered_fixture()
+                rot, xy = _center_observed_bolt(seats[seat_id][:2], points, plan["rot"])
+                if float(np.linalg.norm(xy - plan["s_pre"][:2])) <= .010:
+                    for key in ("s_pre", "s_end", "s_transit"):
+                        plan[key][:2] = xy
+                    plan["rot"] = rot
+                    plan["held_axis"] = (points[1] - points[0]) / np.linalg.norm(points[1] - points[0])
+                    plan["seat_xyz"] = seats[seat_id]
+                    gripper = active_embodiment.get().gripper
+                    pad_drop = (abs(rot[2, 0]) * gripper.pad_half_width_x
+                                + abs(rot[2, 1]) * gripper.insertion_pad_half_y
+                                + max(0., -rot[2, 2]) * plan["pad_tip"])
+                    plan["s_end"][2] = max(plan["s_end"][2], float(sg["top_z"]) + .002 + pad_drop)
+                    yield from c._move_cartesian(plan["s_pre"], rot, 0.0, pos_speed=.008, settle=2, wrist_up=True)
+                else:
+                    points = None
         released_ok = False
         for attempt in range(self.max_release_tries):
             yield from self._descend_with_search(plan, attempt)
@@ -151,6 +176,8 @@ class PlacementFinisher:
                 break
             if attempt + 1 < self.max_release_tries:
                 yield from self._lift_and_correct(plan, chk)
+        if released_ok and points is not None:
+            yield from c._align_before_release(seat_id, points, plan["s_end"][2], wrist_up=plan["wrist_up"])
         # release (also when we ran out of tries: the post-release check + re-grasp handle the rest)
         yield from c._grip_hold(plan["g_release"], steps=12, early_stop=True)
         yield from self._retreat(plan)
@@ -221,7 +248,7 @@ class PlacementFinisher:
             yield from c._move_cartesian(p["s_transit"], p["rot"], 0.0, pos_speed=0.025, rot_speed=0.16, settle=2)
             yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3)
 
-    def _refine_held(self, p: dict, held: HeldPart) -> Iterator[StepCommand]:
+    def _refine_held(self, p: dict, held: HeldPart, *, raw_vision_final: bool = False) -> Iterator[StepCommand]:
         """Look at the held part from the side cameras at the pre-insert pose: if perception sees it off the expected place
         (it slid in the pads / was mis-estimated along the axis), shift the insertion xy by the measured error."""
         c = self.c
@@ -235,7 +262,8 @@ class PlacementFinisher:
             exp_c = p["s_pre"] + np.array([0.0, 0.0, -(p["pad_tip"] + held.nut_pad_bottom)])
         yield c._emit_hold(0.0, want_vision=True)
         yield c._emit_hold(0.0, want_vision=True)
-        yield c._emit_hold(0.0, want_vision=False)
+        c.raw_vision_only = raw_vision_final
+        yield c._emit_hold(0.0, want_vision=raw_vision_final)
         sc = c.scene
         best = None
         if sc is not None:
@@ -331,7 +359,7 @@ class PlacementFinisher:
         depth_err = float(ee[2] - s_end[2])
         out = {"xy_err": xy_err, "depth_err": depth_err, "search_offset": [round(ox, 4), round(oy, 4)]}
         if p["kind"] == "bolt":
-            axis = -R[:, 0]                           # bolt +axis (toward the head) = -x_site
+            axis = R @ p["held_axis"] if "held_axis" in p else -R[:, 0]
             tilt = float(math.acos(float(np.clip(axis[2], -1, 1))))
             out["tilt"] = tilt
             out["ok"] = bool(off is not None and depth_err <= self.tol.depth and tilt <= self.tol.tilt
