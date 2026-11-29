@@ -162,6 +162,18 @@ def typed_choice(row, source):
         return None, None, str(exc)
 
 
+def score_resolver_steps(row, index):
+    candidates = row["candidates"]
+    steps = []
+    for step, expected in zip(row["resolver"], row["expected"], strict=True):
+        before = candidates.get(step["before"], {}).get("truth")
+        after = candidates.get(step["after"], {}).get("truth")
+        steps.append({**step, "expected": expected, "truth": after, "correct": after == expected,
+                      "injected_truth": before, "injected_correct": before == expected})
+    scored = steps if row["task"] == "h06" else [steps[index]]
+    return steps, all(s["correct"] for s in scored), all(s["injected_correct"] for s in scored)
+
+
 def score(args):
     from scripts.eval_local_code_planner import generate, key_for
 
@@ -186,35 +198,32 @@ def score(args):
             pid, pose, error = typed_choice(row, src) if task != "h06" else (None, None, "two target steps")
             decision = row["resolver"][index]
             candidates = row["candidates"]
-            upstream = candidates.get(decision["after"], {})
+            steps, upstream_ok, injected_ok = score_resolver_steps(row, index)
             typed = candidates.get(pid, {})
-            before = candidates.get(decision["before"], {})
-            upstream_ok, typed_ok = upstream.get("truth") == expected, typed.get("truth") == expected
+            typed_ok = typed.get("truth") == expected
             kind = REPLAY[task][index][0]
             same_kind = [c for c in candidates.values() if c["kind"] == kind]
             metric = (decision["parsed_size"] or ("", "length" if kind == "bolt" else "size"))[1]
             views = [c["extents_m"].get(metric, {}) for c in same_kind]
-            target_detected = any(c["truth"] == expected for c in candidates.values())
-            target_correct_kind = any(c["truth"] == expected for c in same_kind)
-            target_measured = any(c["truth"] == expected and v for c, v in zip(same_kind, views, strict=True))
+            goals = set(row["expected"]) if task == "h06" else {expected}
+            target_detected = goals <= {c["truth"] for c in candidates.values()}
+            target_correct_kind = goals <= {c["truth"] for c in same_kind}
+            target_measured = goals <= {c["truth"] for c, v in zip(same_kind, views, strict=True) if v}
             key = (row["profile"], task, row["mode"])
             count = counts.setdefault(key, Counter())
             count.update({"n": 1, decision["decision"]: 1, "resolver": upstream_ok, "typed": typed_ok,
                           "typed_null": pid is None, "typed_only": typed_ok and not upstream_ok,
-                          "resolver_only": upstream_ok and not typed_ok, "injected": before.get("truth") == expected,
+                          "resolver_only": upstream_ok and not typed_ok, "injected": injected_ok,
                           "physical_seen": target_detected, "true_seen": target_correct_kind,
                           "true_measured": target_measured,
                           "resolver_pose": upstream_ok and decision["pose"] == "standing",
                           "typed_pose": typed_ok and pose == "head_down",
                           "resolver_spurious_pose": decision["pose"] is not None,
                           "typed_spurious_pose": pose not in (None, "unspecified")})
-            steps = []
-            for step, goal in zip(row["resolver"], row["expected"], strict=True):
-                selected = candidates.get(step["after"], {}).get("truth")
-                steps.append({**step, "expected": goal, "truth": selected, "correct": selected == goal})
             output.write(json.dumps({"profile": row["profile"], "task": task, "seed": row["seed"],
-                                     "mode": row["mode"], "expected": expected, "injected": before.get("truth"),
-                                     "resolver": upstream.get("truth"), "resolver_correct": upstream_ok,
+                                     "mode": row["mode"], "expected": expected, "injected": steps[index]["injected_truth"],
+                                     "injected_correct": injected_ok,
+                                     "resolver": steps[index]["truth"], "resolver_correct": upstream_ok,
                                      "decision": decision["decision"], "resolver_pose": decision["pose"],
                                      "typed_id": pid, "typed": typed.get("truth"), "typed_correct": typed_ok,
                                      "typed_pose": pose, "typed_error": error,

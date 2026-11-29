@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.compare_hidden_resolver import associate, typed_choice
+from scripts.compare_hidden_resolver import associate, score_resolver_steps, typed_choice
 from scripts.eval_code_planner import FAMILIES, SCENES, scene
 from scripts.eval_local_code_planner import sha256_file
 from vlm_local.code_planner import Goal, Part, ProgramError, compile_program, size_rule, with_fallback
@@ -152,6 +152,19 @@ class CodePlannerTest(unittest.TestCase):
         for direction, expected in (("min", "P2"), ("max", "P1")):
             source = json.dumps({"kind": "nut", "field": "left_mm", "pick": direction, "support": "not_requested"})
             self.assertEqual(typed_choice(row, source), (expected, "unspecified", None))
+
+    def test_hidden_replay_h06_requires_both_nut_targets(self):
+        row = {
+            "task": "h06", "expected": ["nut_a", "nut_b"],
+            "candidates": {"P1": {"truth": "nut_a"}, "P2": {"truth": "nut_b"}},
+            "resolver": [{"before": "P1", "after": "P1"}, {"before": "P?", "after": "P?"}],
+        }
+        steps, correct, injected_correct = score_resolver_steps(row, 0)
+        self.assertEqual([s["correct"] for s in steps], [True, False])
+        self.assertFalse(correct)
+        self.assertFalse(injected_correct)
+        row["resolver"][1]["after"] = "P2"
+        self.assertEqual(score_resolver_steps(row, 0)[1:], (True, False))
 
 
 if __name__ == "__main__":
