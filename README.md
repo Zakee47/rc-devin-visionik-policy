@@ -46,9 +46,9 @@ Never commit weights; `.gitignore` already excludes common checkpoint files.
 ## What is in here
 
 This release uses the public weights snapshot
-`Zakee47/rc-devin-visionik-policy@5f2561b07c5797eadacab4006ac9e76e3c36606b`.
-The part detector, target fix and upright grasp are enabled by default. Wrist NBV
-is disabled by default and needs separately provisioned twin assets to run.
+`Zakee47/rc-devin-visionik-policy@c110a880247a4095d98356c9c096809b56ba2c3c`.
+The part detector, target fix, upright grasp and wrist NBV are enabled by default.
+Wrist NBV loads the pinned snapshot's assets from `/weights/twin_assets`.
 
 | Path | What it is |
 |---|---|
