@@ -21,7 +21,7 @@ from .classical.kinematics import active_embodiment, down_mat, fk_pose, nearest_
 from .classical.planner import EpisodeController, StepCommand
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
-from .plan import PlannedGoal
+from .plan import PlannedGoal, WasherBoltGoal, WasherBoltOp
 from .skills_v2 import PlacementV2Mixin
 
 TRACK_RADIUS = 0.10          # a tracked part may have moved this far between detections
@@ -121,6 +121,8 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
     def _grasp_fn(self, goal):
         if goal.part_kind == "nut":
             return self._compute_flat_nut_grasp
+        if isinstance(goal, WasherBoltGoal):
+            return lambda p, s, fy, ry: self._compute_tray_grasp(goal, p, s, fy, ry, sized_washer=True)
         return lambda p, s, fy, ry: self._compute_tray_grasp(goal, p, s, fy, ry)
 
     def _surface_z(self, goal, seats) -> float:
@@ -175,10 +177,40 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                     best, best_s = c, s
         return best
 
+    def _washer_bolt_destination(self, goal: WasherBoltGoal, seats, previous=None) -> tuple[np.ndarray, float] | None:
+        if goal.operation == WasherBoltOp.WASHER_OVER_BORE:
+            if goal.seat_id not in seats:
+                return None
+            seat = np.asarray(seats[goal.seat_id], dtype=float)
+            return seat[:2], float(seat[2])
+        if self.scene is None or goal.ref_part_xy is None:
+            return previous
+        ref = min((p for p in self.scene.parts if p.kind == "bolt" and p.raw_kind == goal.ref_model
+                   and p.confidence >= .25),
+                  key=lambda p: np.linalg.norm(p.position[:2] - goal.ref_part_xy), default=None)
+        if ref is None or np.linalg.norm(ref.position[:2] - goal.ref_part_xy) > .025:
+            return previous
+        if ref.pose_hint != "standing" or abs(ref.axis[2]) < .97:
+            return None
+        axis_to_tip = ref.axis if ref.axis[2] > 0 else -ref.axis
+        tip = ref.position - FASTENER_GEOM[ref.raw_kind]["tip_x"] * axis_to_tip
+        return tip[:2], float(tip[2])
+
+    def _settle_washer_pose(self, grip: float) -> Iterator[StepCommand]:
+        target, _ = fk_pose(self.q_target)
+        for _ in range(8):
+            if (np.linalg.norm(self.proprio["ee_pos"] - target) <= .0006
+                    and np.max(np.abs(self.proprio["joint_vel"])) <= .025):
+                break
+            yield self._emit_hold(grip, want_vision=False)
+
     # ------------------------------------------------------------------ generic pick -> carry -> drop skill
     def _execute_place_goal(self, goal) -> Iterator[StepCommand]:
         gripper = active_embodiment.get().gripper
         min_grip = self._min_grip_for_part(goal.part_model)
+        relation_washer = isinstance(goal, WasherBoltGoal)
+        thread_over_bolt = relation_washer and goal.operation == WasherBoltOp.WASHER_ON_BOLT
+        tip = self._washer_bolt_destination(goal, {}) if thread_over_bolt else None
         for attempt in range(4):
             self.tracker.reset_part()
             if attempt > 0:
@@ -203,20 +235,36 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
             if meta.get("target_rejected"):
                 continue
             mode = meta.get("mode", "flat")
-            yield from self._grip_hold(0.0, steps=16 if goal.part_kind == "washer" else 14, early_stop=True)
+            grasp = meta.get("washer_grasp") if relation_washer else None
+            if relation_washer and grasp is None:
+                return
+            close = grasp.close if grasp is not None else 0.0
+            if grasp is not None:
+                min_grip = grasp.min_hold
+            if thread_over_bolt:
+                tip = self._washer_bolt_destination(goal, {}, tip)
+                yield from self._settle_washer_pose(0.82)
+            yield from self._grip_hold(close, steps=16 if goal.part_kind == "washer" else 14, early_stop=True)
             cur_p, cur_r = fk_pose(self.q_target)
             lift_z = 0.28 if goal.part_kind != "bolt" else 0.295
-            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.026, settle=1)
+            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, close, pos_speed=0.026, settle=1)
             g_now = self.proprio["gripper"]
             if g_now < min_grip or g_now > 0.78:
                 self._log("place_grasp_failed", gripper=round(float(g_now), 3), attempt=attempt)
                 yield from self._grip_hold(0.75, steps=8, early_stop=True, want_vision=True)
                 continue
             # fresh look from the lifted pose (destination part may have moved), then carry
-            yield self._emit_hold(0.0, want_vision=True)
+            yield self._emit_hold(close, want_vision=True)
             seats, fyaw, fixture_xy = self._get_filtered_fixture()
-            dxy = self._dest_xy(goal, seats)
-            surf = self._surface_z(goal, seats)
+            if relation_washer:
+                destination = self._washer_bolt_destination(goal, seats, tip)
+                if destination is None:
+                    yield from self._grip_hold(0.82, steps=10, early_stop=True)
+                    return
+                dxy, surf = destination
+            else:
+                dxy = self._dest_xy(goal, seats)
+                surf = self._surface_z(goal, seats)
             cur_yaw = self._cur_ee_yaw()
             place_yaw = nearest_pi_yaw(fyaw + math.pi / 2.0, cur_yaw) if (goal.part_kind == "bolt" and mode == "lying") else cur_yaw
             rot = down_mat(place_yaw)
@@ -235,12 +283,14 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], safe_z]), cur_r, 0.0,
                                                 pos_speed=0.026, settle=1)
                 lift_z = safe_z
-            yield from self._move_cartesian(np.array([dxy[0], dxy[1], lift_z]), rot, 0.0, pos_speed=0.028, rot_speed=0.18, settle=2)
+            yield from self._move_cartesian(np.array([dxy[0], dxy[1], lift_z]), rot, close, pos_speed=0.028, rot_speed=0.18, settle=2)
             if self.proprio["gripper"] < min_grip:
                 yield from self._grip_hold(0.75, steps=8, early_stop=True, want_vision=True)
                 continue
             # lowest allowed palm z: part bottom ~ surface + clearance
-            if goal.part_kind == "washer":
+            if grasp is not None:
+                drop_z = surf + grasp.reach + grasp.clearance + .001
+            elif goal.part_kind == "washer":
                 drop_z = surf + 0.006 + gripper.pad_tip_washer + (0.004 if getattr(goal, "relation", None) == "on" else 0.0)
             elif goal.part_kind == "nut":
                 drop_z = surf + 0.0145 + 0.010 + gripper.pad_tip_nut_flat
@@ -250,14 +300,16 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 drop_z = surf + 0.032 + gripper.pad_tip_bolt_m30
             else:
                 drop_z = surf + 0.018 + gripper.pad_tip_bolt_m30
-            yield from self._move_cartesian(np.array([dxy[0], dxy[1], drop_z]), rot, 0.0, pos_speed=0.018, max_step=0.040, settle=2)
+            yield from self._move_cartesian(np.array([dxy[0], dxy[1], drop_z]), rot, close, pos_speed=0.018, max_step=0.040, settle=2)
+            if thread_over_bolt:
+                yield from self._settle_washer_pose(close)
             g_rel = 0.82 if goal.part_kind in ("washer", "nut") else 0.72
             yield from self._grip_hold(g_rel, steps=10, early_stop=True)
             yield from self._move_cartesian(np.array([dxy[0], dxy[1], lift_z]), rot, g_rel, pos_speed=0.028, settle=1)
             self._log("placed", goal=goal.goal_id, dest_xy=[round(float(dxy[0]), 3), round(float(dxy[1]), 3)], surf=surf)
             for i in range(10):
                 yield self._emit_hold(g_rel, want_vision=(i == 8))
-            return
+            return True
 
     # ------------------------------------------------------------------ dispatch
     @staticmethod
@@ -280,7 +332,10 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
             seat = SEAT_LOCAL_GEOM.get(getattr(goal, "seat_id", ""), {})
             kind = seat.get("kind")
             rel = getattr(goal, "relation", None)
-            if rel:
+            if isinstance(goal, WasherBoltGoal) and goal.part_kind == "washer":
+                if not (yield from self._execute_place_goal(goal)):
+                    break
+            elif rel:
                 yield from self._execute_place_goal(goal)
             elif kind == "tray" and goal.part_kind in ("bolt", "washer"):
                 yield from self._execute_tray_goal(goal)

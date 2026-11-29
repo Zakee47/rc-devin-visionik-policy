@@ -80,3 +80,6 @@ The washer detection release adds eval detection to the washer sizing build. It 
 
 
 The washer lift release lowers the calibrated small-washer rim pickup by 0.65 mm. It pins weights revision `5f2561b07c5797eadacab4006ac9e76e3c36606b` and keeps wrist NBV off by default.
+
+
+Washer and bolt relation skills enable `RC_WASHER_BOLT` (package-only default). Factory revision: `642de7a7caedc0918e3751a22fdee187847ebc45`; weights revision: `5f2561b07c5797eadacab4006ac9e76e3c36606b`.

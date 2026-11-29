@@ -14,14 +14,17 @@ pixel targets; here one call answers the whole ordered list with candidate ids a
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Protocol
 
 import numpy as np
 
-from .classical.scene_interface import (SEAT_LOCAL_GEOM, GoalSpec, PartEstimate, SceneEstimate, matches_seat_size,
+from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, GoalSpec, PartEstimate, SceneEstimate, matches_seat_size,
                                         parse_task_goals, select_target_part)
+from .classical.washer_grasp import WASHER_GEOMETRY
 
 SEAT_IDS = tuple(SEAT_LOCAL_GEOM)  # tray, bore_m24, bore_m16, bore_m30, hex_m30, hex_m36, hex_m24
 KIND_OF = {"bolt": "bolt", "nut": "nut", "washer": "washer"}
@@ -35,6 +38,18 @@ class Step:
     pt_left: list[float] | None = None   # optional 2D point of the part in the LEFT image (px)
     pt_right: list[float] | None = None
     note: str = ""
+
+
+class WasherBoltOp(Enum):
+    WASHER_ON_BOLT = "washer_on_bolt"
+    WASHER_OVER_BORE = "washer_over_bore"
+    BOLT_THROUGH_WASHER = "bolt_through_washer"
+
+
+@dataclass
+class WasherBoltStep(Step):
+    operation: WasherBoltOp = WasherBoltOp.WASHER_ON_BOLT
+    washer_model: str = ""
 
 
 @dataclass
@@ -70,6 +85,12 @@ class PlannedGoal:
     ref_part_kind: str | None = None
     ref_seat: str | None = None
     ref_model: str | None = None
+
+
+@dataclass
+class WasherBoltGoal(PlannedGoal):
+    operation: WasherBoltOp = WasherBoltOp.WASHER_ON_BOLT
+    washer_model: str = ""
 
 
 class PlanContext:
@@ -139,6 +160,76 @@ class HardcodedPlanner:
         return plan
 
 
+_REL_BOLT = r"(?:the )?(?:(?P<size>smaller|shorter|larger|longer) )?bolt"
+_ON_BOLT = re.compile(
+    r"(?:put|place|slide|set) (?:the )?washer (?:down )?(?:on|onto|over|around) "
+    r"(?:the )?(?:standing )?bolt(?:'s shank)?"
+)
+_THROUGH_WASHER = (
+    re.compile(rf"(?:(?:insert|put|pass|place) )?{_REL_BOLT}"
+               r"(?: (?:in|into) (?:its matching|its|the matching) (?:hole|bore))? through (?:the )?washer"),
+    re.compile(rf"(?:put|place|lay) (?:the )?washer (?:on|over) {_REL_BOLT}'s matching (?:hole|bore)"
+               r"(?:, then| and) (?:insert|put|pass) (?:the |that )?(?:(?:smaller|shorter|larger|longer) )?bolt"
+               r" through (?:the )?washer"),
+    re.compile(rf"(?:put|place|lay) (?:the )?washer (?:on|over) the (?:hole|bore) that matches {_REL_BOLT}"
+               r"(?:, then| and) (?:insert|put|pass) (?:that|the) bolt through (?:it|the washer)"),
+)
+
+
+def washer_bolt_relation(instruction: str) -> tuple[WasherBoltOp, str | None] | None:
+    if os.environ.get("RC_WASHER_BOLT", "1") != "1":
+        return None
+    text = " ".join(instruction.lower().replace("’", "'").split()).rstrip(".!?")
+    if _ON_BOLT.fullmatch(text):
+        return WasherBoltOp.WASHER_ON_BOLT, None
+    for pattern in _THROUGH_WASHER:
+        if match := pattern.fullmatch(text):
+            return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"]
+    return None
+
+
+def plan_washer_bolt(ctx: PlanContext) -> Plan | None:
+    parsed = washer_bolt_relation(ctx.instruction)
+    if parsed is None:
+        return None
+    operation, size = parsed
+    on_bolt = operation == WasherBoltOp.WASHER_ON_BOLT
+    bolts = [(pid, p) for pid, p in ctx.ids.items()
+             if p.kind == "bolt" and p.raw_kind in FASTENER_GEOM and p.confidence >= .25
+             and p.extra.get("pose_source") != "unavailable" and (not on_bolt or p.pose_hint == "standing")]
+    if size is not None and bolts:
+        rank = max if size in ("larger", "longer") else min
+        key = "length" if size in ("shorter", "longer") else "diameter"
+        expected = rank(FASTENER_GEOM[p.raw_kind][key] for _, p in bolts)
+        bolts = [(pid, p) for pid, p in bolts if FASTENER_GEOM[p.raw_kind][key] == expected]
+    plan = Plan([], source="washer-bolt")
+    if len(bolts) != 1:
+        plan.problems.append("expected one grounded reference bolt")
+        return plan
+    bolt_id, bolt = bolts[0]
+    geom = FASTENER_GEOM[bolt.raw_kind]
+    seat = f"bore_{bolt.raw_kind.removeprefix('bolt_').split('x')[0]}"
+    washers = [(pid, p) for pid, p in ctx.ids.items()
+               if p.kind == "washer" and p.raw_kind in WASHER_GEOMETRY and p.pose_hint == "lying"
+               and p.confidence >= .25 and p.extra.get("pose_source") != "unavailable"]
+    washers = [(pid, p) for pid, p in washers
+               if geom["diameter"] < WASHER_GEOMETRY[p.raw_kind][1] < geom["across_flats"]
+               and (on_bolt or (seat in SEAT_LOCAL_GEOM and WASHER_GEOMETRY[p.raw_kind][0] >
+                               SEAT_LOCAL_GEOM[seat]["diameter"] + 2 * SEAT_LOCAL_GEOM[seat]["chamfer"]))]
+    if not washers or (not on_bolt and (ctx.scene is None or seat not in ctx.scene.seats)):
+        plan.problems.append("no compatible perceived washer or bore")
+        return plan
+    washer_id, washer = washers[0]
+    if on_bolt:
+        plan.steps.append(WasherBoltStep(washer_id, f"on:{bolt_id}", operation=operation, washer_model=washer.raw_kind))
+    else:
+        plan.steps.extend([
+            WasherBoltStep(washer_id, seat, operation=WasherBoltOp.WASHER_OVER_BORE, washer_model=washer.raw_kind),
+            WasherBoltStep(bolt_id, seat, operation=operation, washer_model=washer.raw_kind),
+        ])
+    return plan
+
+
 def _cos(a: float) -> float:
     return math.cos(a)
 
@@ -170,6 +261,8 @@ def validate_and_ground(plan: Plan, ctx: PlanContext) -> tuple[list[PlannedGoal]
         g = PlannedGoal(goal_id=f"{pid}->{dest}", part_kind=part.kind, part_model=model, seat_id="",
                         target_xy=part.position[:2].copy(),
                         colour_hint=str(part.extra.get("color") or part.extra.get("colour") or "") or None)
+        if isinstance(s, WasherBoltStep):
+            g = WasherBoltGoal(**vars(g), operation=s.operation, washer_model=s.washer_model)
         if dest in SEAT_LOCAL_GEOM:
             if not matches_seat_size(model, dest):
                 problems.append(f"step {i}: {model} does not match {dest}")
