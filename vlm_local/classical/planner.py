@@ -57,6 +57,7 @@ from .scene_interface import (
     SceneEstimate,
     TemporalSceneFilter,
     has_trusted_identity,
+    in_reachable_table,
     is_part_in_seat,
     parse_task_goals,
     select_target_part,
@@ -96,6 +97,18 @@ def _fast_path_enabled() -> bool:
 
 def _precise_place_enabled() -> bool:
     return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
+
+
+def _standing_bolt_for_tip(part: PartEstimate, model: str) -> bool:
+    return (
+        part.kind == "bolt"
+        and part.raw_kind == model
+        and part.pose_hint == "standing"
+        and float(part.axis[2]) < -0.95
+        and part.confidence >= 0.65
+        and {"left", "right"}.issubset(part.extra.get("views") or ())
+        and not part.extra.get("occluded")
+    )
 
 
 def _nearest_high_wrist_goal(q_goal, q_start):
@@ -1038,6 +1051,77 @@ class EpisodeController:
 
     # ------------------------------------------------------------------ Skill 2: M16 bolt -> bore_m16
 
+    def _standing_bolt_tip_path(
+        self, part: PartEstimate, geom: dict[str, float]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        scene = self.scene
+        if scene is None or scene.fixture_confidence < 0.60:
+            return None
+        gripper = active_embodiment.get().gripper
+        xy = part.position[:2]
+        other_parts = [p for p in scene.parts if float(np.linalg.norm(p.position[:2] - xy)) > 0.012]
+        head_radius = geom["across_flats"] / math.sqrt(3.0)
+        approach, sweep = 0.055, 0.035
+        fall = geom["length"] + geom["head_height"]
+        tip_z = float(part.position[2]) - geom["tip_x"] - 0.016 + gripper.pad_tip_closed
+        directions = []
+        for yaw in np.arange(8) * (math.pi / 4.0):
+            direction = np.array([math.cos(yaw), math.sin(yaw)])
+            landing_center = np.r_[xy + (0.5 * fall + sweep) * direction, geom["lying_radius"]]
+            if not in_reachable_table(landing_center):
+                continue
+            corridor = xy + np.linspace(-approach, fall, 12)[:, None] * direction
+            clearance = min(scene.fixture_distance(point) - 0.06 for point in corridor)
+            for other in other_parts:
+                g = FASTENER_GEOM.get(other.raw_kind, {})
+                radius = max(
+                    0.020,
+                    0.5 * (g.get("length", 0.0) + g.get("head_height", 0.0)),
+                    g.get("across_flats", 0.0) / math.sqrt(3.0),
+                    0.5 * g.get("outer_diameter", 0.0),
+                )
+                along = float(np.clip((other.position[:2] - xy) @ direction, -approach, fall))
+                separation = float(np.linalg.norm(other.position[:2] - xy - along * direction))
+                clearance = min(clearance, separation - radius - head_radius - 0.006)
+            if clearance > 0.0:
+                directions.append((clearance, float(yaw), direction))
+
+        ref_yaw = self._cur_ee_yaw()
+        for _, yaw, direction in sorted(directions, key=lambda d: -d[0]):
+            rot = down_mat(nearest_pi_yaw(yaw, ref_yaw))
+            pre = np.r_[xy - approach * direction, tip_z]
+            end = np.r_[xy + sweep * direction, tip_z]
+            high = pre.copy()
+            high[2] = 0.28
+            q = self.q_target
+            for pos in (high, pre, 0.5 * (pre + end), end):
+                solved = self.ik.solve(pos, rot, q)
+                if not solved.converged or solved.clearance_pen != 0.0 or not safety_configuration_ok(solved.q):
+                    break
+                q = solved.q
+            else:
+                return high, pre, end, rot
+        return None
+
+    def _tip_standing_bolt(self, part: PartEstimate, geom: dict[str, float]) -> Iterator[StepCommand]:
+        """Tip the shank from above before using the flat-bolt grasp."""
+        path = self._standing_bolt_tip_path(part, geom)
+        if path is None:
+            return False
+        high, pre, end, rot = path
+        yield from self._ensure_safe_height(0.28, 0.0)
+        yield from self._bolt_transit_motion(
+            self._move_cartesian(high, rot, 0.0, pos_speed=0.026, settle=2),
+        )
+        self.motion_phase = "contact"
+        yield from self._move_cartesian(pre, rot, 0.0, pos_speed=0.012, settle=2)
+        yield from self._move_cartesian(end, rot, 0.0, pos_speed=0.008, settle=2)
+        self.motion_phase = "transit"
+        retreat = end.copy()
+        retreat[2] = high[2]
+        yield from self._move_cartesian(retreat, rot, 0.55, pos_speed=0.020, settle=3, want_vision=True)
+        return True
+
     def _unlean_bolt(self, part: PartEstimate, fyaw: float) -> Iterator[StepCommand]:
         """Grasp a leaning M16 bolt off the fixture -y face and lay it flat on clear table."""
         pos = part.position
@@ -1225,6 +1309,18 @@ class EpisodeController:
             if part is None:
                 return
             seats, fyaw, _ = self._get_filtered_fixture()
+
+            if (
+                os.environ.get("RC_UPRIGHT_GRASP", "0") == "1"
+                and _standing_bolt_for_tip(part, goal.part_model)
+                and (yield from self._tip_standing_bolt(part, geom))
+            ):
+                self.tracker.reset_part()
+                yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
+                part = self.tracker.filtered_part()
+                if part is None:
+                    continue
+                seats, fyaw, _ = self._get_filtered_fixture()
 
             # 1. If leaning or standing, lay bolt flat on clear table first, then re-observe
             if part.pose_hint in ("leaning", "standing"):
