@@ -160,31 +160,34 @@ class HardcodedPlanner:
         return plan
 
 
-_REL_BOLT = r"(?:the )?(?:(?P<size>smaller|shorter|larger|longer) )?bolt"
+_REL_BOLT = r"(?:(?:the|a|that|this) )?(?:(?P<size>smaller|shorter|larger|longer) )?(?:(?:standing|upright|vertical) )?bolt\b"
+_BOLT_SIZE = re.compile(r"\b(smaller|shorter|larger|longer) bolt\b")
 _ON_BOLT = re.compile(
-    r"(?:put|place|slide|set) (?:the )?washer (?:down )?(?:on|onto|over|around) "
-    r"(?:the )?(?:standing )?bolt(?:'s shank)?"
+    rf"\bwasher (?:down )?(?:on|onto|over|around) {_REL_BOLT}(?!'s\b(?! shank\b))"
 )
-_THROUGH_WASHER = (
-    re.compile(rf"(?:(?:insert|put|pass|place) )?{_REL_BOLT}"
-               r"(?: (?:in|into) (?:its matching|its|the matching) (?:hole|bore))? through (?:the )?washer"),
-    re.compile(rf"(?:put|place|lay) (?:the )?washer (?:on|over) {_REL_BOLT}'s matching (?:hole|bore)"
-               r"(?:, then| and) (?:insert|put|pass) (?:the |that )?(?:(?:smaller|shorter|larger|longer) )?bolt"
-               r" through (?:the )?washer"),
-    re.compile(rf"(?:put|place|lay) (?:the )?washer (?:on|over) the (?:hole|bore) that matches {_REL_BOLT}"
-               r"(?:, then| and) (?:insert|put|pass) (?:that|the) bolt through (?:it|the washer)"),
+_BOLT_THROUGH = re.compile(
+    rf"\b{_REL_BOLT}(?: (?:in|into) [^,;.!?]*?\b(?:hole|bore))? through (?:(?:the|a|that) )?(?P<object>washer|it)\b"
+)
+_WASHER_AT_BORE = re.compile(r"\bwasher (?:on|onto|over) [^,;.!?]*?\b(?:hole|bore)\b")
+_WASHER_UNDER_HEAD = re.compile(
+    rf"\b{_REL_BOLT}[^,;.!?]*?\bwasher under (?:its|(?:the )?bolt's) head\b"
 )
 
 
 def washer_bolt_relation(instruction: str) -> tuple[WasherBoltOp, str | None] | None:
     if os.environ.get("RC_WASHER_BOLT", "1") != "1":
         return None
-    text = " ".join(instruction.lower().replace("’", "'").split()).rstrip(".!?")
-    if _ON_BOLT.fullmatch(text):
-        return WasherBoltOp.WASHER_ON_BOLT, None
-    for pattern in _THROUGH_WASHER:
-        if match := pattern.fullmatch(text):
-            return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"]
+    text = " ".join(instruction.lower().replace("’", "'").split())
+    for match in _BOLT_THROUGH.finditer(text):
+        before = text[:match.start()]
+        washer_at_bore = _WASHER_AT_BORE.search(before)
+        if match["object"] == "washer" or washer_at_bore:
+            antecedent = _BOLT_SIZE.search(before, washer_at_bore.start()) if washer_at_bore else None
+            return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"] or (antecedent.group(1) if antecedent else None)
+    if match := _WASHER_UNDER_HEAD.search(text):
+        return WasherBoltOp.BOLT_THROUGH_WASHER, match["size"]
+    if match := _ON_BOLT.search(text):
+        return WasherBoltOp.WASHER_ON_BOLT, match["size"]
     return None
 
 
@@ -219,7 +222,11 @@ def plan_washer_bolt(ctx: PlanContext) -> Plan | None:
     if not washers or (not on_bolt and (ctx.scene is None or seat not in ctx.scene.seats)):
         plan.problems.append("no compatible perceived washer or bore")
         return plan
-    washer_id, washer = washers[0]
+    target_xy = bolt.position[:2] if on_bolt else ctx.scene.seats[seat][:2]
+    washer_id, washer = min(washers, key=lambda candidate: (
+        WASHER_GEOMETRY[candidate[1].raw_kind][1],
+        np.linalg.norm(candidate[1].position[:2] - target_xy),
+    ))
     if on_bolt:
         plan.steps.append(WasherBoltStep(washer_id, f"on:{bolt_id}", operation=operation, washer_model=washer.raw_kind))
     else:

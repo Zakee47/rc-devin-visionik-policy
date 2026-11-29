@@ -83,3 +83,6 @@ The washer lift release lowers the calibrated small-washer rim pickup by 0.65 mm
 
 
 Washer and bolt relation skills enable `RC_WASHER_BOLT` (package-only default). Factory revision: `642de7a7caedc0918e3751a22fdee187847ebc45`; weights revision: `5f2561b07c5797eadacab4006ac9e76e3c36606b`.
+
+
+Washer and bolt relation skills enable `RC_WASHER_BOLT` (factory default). Factory revision: `3a6838c8bb8ab7dacf817c91b7f31ffd4f925251`; weights revision: `5f2561b07c5797eadacab4006ac9e76e3c36606b`.
