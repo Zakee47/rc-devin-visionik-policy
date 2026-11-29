@@ -30,12 +30,18 @@ def key_for(method: str, phrase: str) -> str:
     return hashlib.sha256(json.dumps(config).encode()).hexdigest()
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def generate(cache, missing, weights: Path, path: Path) -> None:
     from llama_cpp import Llama, LlamaGrammar, __version__
 
-    with weights.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    identity = {"file": weights.name, "sha256": digest, "llama_cpp_python": __version__,
+    identity = {"file": weights.name, "sha256": sha256_file(weights), "llama_cpp_python": __version__,
                 "threads": THREADS, "context": CONTEXT}
     if any(cache["runtime"].get(key) != value for key, value in identity.items()) and cache["records"]:
         raise ValueError("weights/runtime changed; use a separate cache file")

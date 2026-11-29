@@ -1,7 +1,11 @@
+import hashlib
 import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from scripts.eval_code_planner import FAMILIES, SCENES, scene
+from scripts.eval_local_code_planner import sha256_file
 from vlm_local.code_planner import Goal, Part, ProgramError, compile_program, size_rule, with_fallback
 from vlm_local.intent_planner import compile_intent, ground_orientation
 
@@ -112,6 +116,13 @@ class CodePlannerTest(unittest.TestCase):
         for update in ({"pick": 1}, {"support": "head_end"}, {"part": "P9"}):
             with self.subTest(update=update), self.assertRaises(ProgramError):
                 compile_intent(json.dumps(intent | update))
+
+    def test_local_weight_hash_matches_sha256_across_chunks(self):
+        data = b"planner-weight" * 100_000
+        with tempfile.TemporaryDirectory() as directory:
+            weights = Path(directory) / "weights"
+            weights.write_bytes(data)
+            self.assertEqual(sha256_file(weights), hashlib.sha256(data).hexdigest())
 
 
 if __name__ == "__main__":
