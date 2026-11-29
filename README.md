@@ -77,3 +77,6 @@ The washer grasp and sizing release enables `RC_WASHER_SIZE` by default. It keep
 
 
 The washer detection release adds eval detection to the washer sizing build. It keeps the pinned weights revision `5f2561b07c5797eadacab4006ac9e76e3c36606b` and wrist NBV defaults off.
+
+
+The washer lift release lowers the calibrated small-washer rim pickup by 0.65 mm. It pins weights revision `5f2561b07c5797eadacab4006ac9e76e3c36606b` and keeps wrist NBV off by default.

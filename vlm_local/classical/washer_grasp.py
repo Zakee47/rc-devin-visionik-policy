@@ -33,4 +33,5 @@ def washer_grasp(model: str) -> WasherGrasp | None:
     if not jaws[0, 0] <= gap <= jaws[-1, 0]:
         return None
     close, empty, reach = (float(np.interp(gap, jaws[:, 0], values)) for values in jaws[:, 1:].T)
-    return WasherGrasp(reach, .4 * thickness, close, empty + .00035)
+    clearance = .4 * thickness - .00065
+    return WasherGrasp(reach, clearance, close, empty + .00035)
