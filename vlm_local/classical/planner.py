@@ -19,6 +19,7 @@ from typing import Any, Iterator
 import numpy as np
 
 from . import v13_cell as V13  # v13 port
+from .carry import carry_height, safe_carry_enabled
 from .kinematics import (
     HOME_Q,
     NUM_JOINTS,
@@ -70,6 +71,25 @@ WRIST_HOVER_HEIGHT_M = 0.100
 HIGH_TRANSIT_Z = 0.24
 TRAY_FAST_CARRY_MIN_Z = 0.25
 LOG = logging.getLogger(__name__)
+PART_GRIP_THRESHOLDS = {
+    "bolt_m16x50": 0.125,
+    "bolt_m24x70": 0.195,
+    "bolt_m30x100": 0.235,
+    "nut_m12": 0.080,
+    "nut_m16": 0.160,
+    "nut_m20": 0.205,
+    "nut_m24": 0.265,
+    "nut_m30": 0.335,
+    "nut_m36": 0.395,
+    "washer_m12": 0.130,
+    "washer_m16": 0.185,
+    "washer_m20": 0.225,
+    "washer_m33": 0.420,
+}
+
+
+def _part_grip_table_enabled() -> bool:
+    return os.environ.get("RC_PART_GRIP_TABLE", os.environ.get("RC_SMALL_WASHER_TRAY", "1")) == "1"
 
 
 def _fast_path_enabled() -> bool:
@@ -206,7 +226,7 @@ def _extract_proprio(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _min_grip_for_part(part_model: str) -> float:
+def _legacy_min_grip_for_part(part_model: str) -> float:
     if "washer" in part_model:
         return 0.34
     if "nut" in part_model:
@@ -227,6 +247,21 @@ class EpisodeController:
                 self._optimization_warning_logged = True
                 LOG.warning("%s failed; using default planner path: %s", flag, exc)
             return default
+
+    def _min_grip_for_part(self, model: str) -> float:
+        default = _legacy_min_grip_for_part(model)
+        if not _part_grip_table_enabled():
+            return default
+        return self._with_optimization(
+            "RC_PART_GRIP_TABLE", lambda: PART_GRIP_THRESHOLDS.get(model, default), default,
+        )
+
+    def _carry_height(self, base: float, model: str, seat: str, mode: str, *, rotate_to_insert: bool = False) -> float:
+        if not safe_carry_enabled():
+            return base
+        return self._with_optimization(
+            "RC_SAFE_CARRY", lambda: carry_height(base, model, seat, mode, rotate_to_insert=rotate_to_insert), base,
+        )
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
@@ -827,7 +862,7 @@ class EpisodeController:
 
     def _execute_tray_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
         max_attempts = 4
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(max_attempts):
@@ -1121,7 +1156,7 @@ class EpisodeController:
     def _execute_bolt_hole_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m16x50"])
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["bore_m16"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):
@@ -1164,8 +1199,9 @@ class EpisodeController:
             yield from self._grip_hold(0.0, steps=14, early_stop=True)
             self.motion_phase = "transit"
             cur_p, cur_r = fk_pose(self.q_target)
+            lift_z = self._carry_height(0.28, goal.part_model, goal.seat_id, "lying", rotate_to_insert=True)
             yield from self._move_cartesian(
-                np.array([cur_p[0], cur_p[1], 0.28], dtype=np.float64),
+                np.array([cur_p[0], cur_p[1], lift_z], dtype=np.float64),
                 cur_r,
                 0.0,
                 pos_speed=0.024,
@@ -1228,22 +1264,27 @@ class EpisodeController:
                 dtype=np.float64,
             )
 
-            # Solve wrist-up IK backwards from s_ins -> s_pre -> s_transit to stay on ONE wrist-up branch
-            q_ins_ref = self.ik.solve(s_ins, rot_insert, self.q_target, wrist_up=True).q
-            q_pre_ref = self.ik.solve(s_pre, rot_insert, q_ins_ref, wrist_up=True).q
-            s_transit = np.array([s_pre[0], s_pre[1], 0.275], dtype=np.float64)
-            q_transit = self.ik.solve(s_transit, rot_insert, q_pre_ref, wrist_up=True).q
-
-            # Safe elevated midpoint if flipping wrist_2 sign across 0
-            q_cur = self.q_target.copy()
-            if q_cur[4] * q_transit[4] < 0.0:
-                q_mid = 0.5 * (q_cur + q_transit)
-                q_mid[1] = min(float(q_mid[1]), -1.55)
-                q_mid[2] = min(float(q_mid[2]), 1.75)
-                yield from self._move_joint(q_mid, 0.0, settle=0)
-
             self.motion_phase = "transit"
-            yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
+            elevated_transit = lift_z > 0.28
+            s_transit = np.array([s_pre[0], s_pre[1], lift_z if elevated_transit else 0.275], dtype=np.float64)
+            if elevated_transit:
+                yield from self._bolt_transit_motion(self._move_cartesian(
+                    s_transit, rot_insert, 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+                ))
+            else:
+                # Solve wrist-up IK backwards from s_ins -> s_pre -> s_transit to stay on ONE wrist-up branch
+                q_ins_ref = self.ik.solve(s_ins, rot_insert, self.q_target, wrist_up=True).q
+                q_pre_ref = self.ik.solve(s_pre, rot_insert, q_ins_ref, wrist_up=True).q
+                q_transit = self.ik.solve(s_transit, rot_insert, q_pre_ref, wrist_up=True).q
+
+                # Safe elevated midpoint if flipping wrist_2 sign across 0
+                q_cur = self.q_target.copy()
+                if q_cur[4] * q_transit[4] < 0.0:
+                    q_mid = 0.5 * (q_cur + q_transit)
+                    q_mid[1] = min(float(q_mid[1]), -1.55)
+                    q_mid[2] = min(float(q_mid[2]), 1.75)
+                    yield from self._move_joint(q_mid, 0.0, settle=0)
+                yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
             self.motion_phase = "contact"
             yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
 
@@ -1414,7 +1455,7 @@ class EpisodeController:
 
     def _execute_nut_pocket_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["hex_m30"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):

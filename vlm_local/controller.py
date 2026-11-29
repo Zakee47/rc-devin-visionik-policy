@@ -19,7 +19,7 @@ import numpy as np
 from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, PAD_TIP_WASHER, down_mat, fk_pose,
                                    nearest_pi_yaw)
 from .classical import v13_cell as V13
-from .classical.planner import EpisodeController, StepCommand, _min_grip_for_part
+from .classical.planner import EpisodeController, StepCommand
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
 from .plan import PlannedGoal
@@ -174,7 +174,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
 
     # ------------------------------------------------------------------ generic pick -> carry -> drop skill
     def _execute_place_goal(self, goal) -> Iterator[StepCommand]:
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         for attempt in range(4):
             self.tracker.reset_part()
             if attempt > 0:
@@ -201,7 +201,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
             mode = meta.get("mode", "flat")
             yield from self._grip_hold(0.0, steps=16 if goal.part_kind == "washer" else 14, early_stop=True)
             cur_p, cur_r = fk_pose(self.q_target)
-            lift_z = 0.28 if goal.part_kind != "bolt" else 0.295
+            lift_z = self._carry_height(0.28 if goal.part_kind != "bolt" else 0.295, goal.part_model, goal.seat_id, mode)
             yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.026, settle=1)
             g_now = self.proprio["gripper"]
             if g_now < min_grip or g_now > 0.78:

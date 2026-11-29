@@ -177,7 +177,9 @@ class PlacementFinisher:
         clearance = seat_clearance(held.model, seat_id)
         return {
             "kind": "bolt", "rot": rot, "s_pre": s_pre, "s_end": s_ins, "wrist_up": True, "grip": 0.0,
-            "s_transit": np.array([s_pre[0], s_pre[1], 0.275]), "g_release": 0.65,
+            "s_transit": np.array([s_pre[0], s_pre[1], self.c._carry_height(
+                0.275, held.model, seat_id, "lying", rotate_to_insert=True,
+            )]), "g_release": 0.65,
             "clearance": clearance, "chamfer": float(sg["chamfer"]), "stall_lag": 0.006, "stall_margin": 0.004,
             "seat_xyz": seat_xyz, "fyaw": fyaw, "pad_tip": pad_tip,
             "xy_tol": max(self.tol.xy_floor, 0.5 * clearance + 0.001),
@@ -206,7 +208,12 @@ class PlacementFinisher:
     # ---------------------------------------------------------------- motion
     def _approach(self, p: dict) -> Iterator[StepCommand]:
         c = self.c
-        if p["kind"] == "bolt":
+        if p["kind"] == "bolt" and p["s_transit"][2] > 0.275:
+            yield from c._move_cartesian(
+                p["s_transit"], p["rot"], 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+            )
+            yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3, wrist_up=True)
+        elif p["kind"] == "bolt":
             q_ins = c.ik.solve(p["s_end"], p["rot"], c.q_target, wrist_up=True).q
             q_pre = c.ik.solve(p["s_pre"], p["rot"], q_ins, wrist_up=True).q
             q_tr = c.ik.solve(p["s_transit"], p["rot"], q_pre, wrist_up=True).q

@@ -14,7 +14,7 @@ from typing import Any, Iterator
 import numpy as np
 
 from .classical.kinematics import (PAD_TIP_NUT_FLAT, closest_hex_yaw, fk_pose, site_rot_from_zx, site_rot_from_zy)
-from .classical.planner import StepCommand, _min_grip_for_part
+from .classical.planner import StepCommand
 from .classical.scene_interface import FASTENER_GEOM, SEAT_LOCAL_GEOM
 from .finisher import (HeldPart, PlacementFinisher, bolt_axis_height_when_lying, bolt_grasp_d_along, bolt_pad_tip)
 
@@ -74,7 +74,7 @@ class PlacementV2Mixin:
         if not (self.placement_v2 and PLACEMENT_V2_BOLT):
             yield from super()._execute_bolt_hole_goal(goal)
             return
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         placements = 0
         for attempt in range(4):
             self.tracker.reset_part()
@@ -104,7 +104,8 @@ class PlacementV2Mixin:
                 continue
             yield from self._grip_hold(0.0, steps=14, early_stop=True)
             cur_p, cur_r = fk_pose(self.q_target)
-            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], 0.28]), cur_r, 0.0, pos_speed=0.024, settle=2)
+            lift_z = self._carry_height(0.28, model, goal.seat_id, "lying", rotate_to_insert=True)
+            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.024, settle=2)
             if self.proprio["gripper"] < min_grip or self.proprio["gripper"] > 0.65:
                 yield from self._grip_hold(0.55, steps=8, early_stop=True, want_vision=True)
                 continue
@@ -122,7 +123,7 @@ class PlacementV2Mixin:
         if not self.placement_v2:
             yield from super()._execute_nut_pocket_goal(goal)
             return
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         placements = 0
         for attempt in range(4):
             self.tracker.reset_part()
