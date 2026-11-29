@@ -123,13 +123,14 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
 
     def _surface_z(self, goal, seats) -> float:
         """Height of the top surface the carried part will rest on at the destination."""
-        if goal.relation == "on" and goal.ref_part_kind == "bolt":
+        relation = getattr(goal, "relation", None)
+        if relation == "on" and goal.ref_part_kind == "bolt":
             geom = FASTENER_GEOM.get(goal.ref_model or "bolt_m30x100", FASTENER_GEOM["bolt_m30x100"])
             return geom["head_height"]  # washer resting on the head of a bolt standing on its head
         if goal.seat_id in SEAT_LOCAL_GEOM:
             g = SEAT_LOCAL_GEOM[goal.seat_id]
             return float(g["floor_z"] if g["kind"] == "tray" else g["top_z"])
-        if goal.relation == "on":
+        if relation == "on":
             return 0.03
         return TABLE_Z
 
@@ -222,7 +223,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 continue
             # lowest allowed palm z: part bottom ~ surface + clearance
             if goal.part_kind == "washer":
-                drop_z = surf + 0.006 + PAD_TIP_WASHER + (0.004 if goal.relation == "on" else 0.0)
+                drop_z = surf + 0.006 + PAD_TIP_WASHER + (0.004 if getattr(goal, "relation", None) == "on" else 0.0)
             elif goal.part_kind == "nut":
                 drop_z = surf + 0.0145 + 0.010 + PAD_TIP_NUT_FLAT
             elif mode == "standing":

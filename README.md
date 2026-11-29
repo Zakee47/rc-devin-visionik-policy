@@ -1,8 +1,8 @@
 # Reality Check VisionIK policy
 
 Use the public Hugging Face weights
-[`Zakee47/rc-devin-visionik-policy`](https://huggingface.co/Zakee47/rc-devin-visionik-policy/tree/77d74903f7d2b6a7a31389994f19e97864a9bf1c)
-at commit `77d74903f7d2b6a7a31389994f19e97864a9bf1c`. The snapshot is mounted
+[`Zakee47/rc-devin-visionik-policy`](https://huggingface.co/Zakee47/rc-devin-visionik-policy/tree/5f2561b07c5797eadacab4006ac9e76e3c36606b)
+at commit `5f2561b07c5797eadacab4006ac9e76e3c36606b`. The snapshot is mounted
 at `/weights`; no weights are stored in this Git repository.
 
 Copy this folder into a new public GitHub repository; it becomes your policy

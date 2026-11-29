@@ -249,7 +249,8 @@ class EpisodeController:
         self.scene: SceneEstimate | None = None
         self.want_vision: bool = True
         self.step_idx: int = 0
-        self._decoy_positions: list[np.ndarray] = []
+        self._decoys: list[PartEstimate] = []
+        self.target_fix_activations: set[str] = set()
         self.motion_phase = "transit"
 
         self._gen: Iterator[StepCommand] = self._run_episode()
@@ -267,8 +268,8 @@ class EpisodeController:
                     if any(has_trusted_identity(p, goal) for goal in self.goals):
                         continue
                     if (p.role or "").lower() in ("decoy", "large_bolt", "bolt_m24") and p.confidence >= 0.50:
-                        if not any(float(np.linalg.norm(p.position[:2] - d[:2])) < 0.04 for d in self._decoy_positions):
-                            self._decoy_positions.append(p.position.copy())
+                        if not any(float(np.linalg.norm(p.position[:2] - d.position[:2])) < 0.04 for d in self._decoys):
+                            self._decoys.append(p)
         self.step_idx += 1
 
         try:
@@ -474,13 +475,13 @@ class EpisodeController:
     ) -> PartEstimate | None:
         if self.scene is None:
             return None
-        return select_target_part(
-            self.scene,
-            goal,
-            min_confidence=min_confidence,
-            ignore_seated=ignore_seated,
-            exclude_positions=self._decoy_positions,
-        )
+        options = dict(min_confidence=min_confidence, ignore_seated=ignore_seated, exclude_decoys=self._decoys)
+        part = select_target_part(self.scene, goal, **options)
+        if part is None and self._decoys and os.environ.get("RC_TARGET_FIX", "1") == "1":
+            part = select_target_part(self.scene, goal, allow_duplicate_target=True, **options)
+            if part is not None:
+                self.target_fix_activations.add(goal.goal_id)
+        return part
 
     def _observe_target(
         self,

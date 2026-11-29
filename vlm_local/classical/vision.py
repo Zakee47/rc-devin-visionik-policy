@@ -2585,7 +2585,27 @@ def _assign_roles(
 # Public Entry Point: estimate_scene(obs: dict) -> dict
 # ==============================================================================
 
-def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = None) -> dict[str, Any]:
+_OPTIMIZATION_WARNINGS: set[str] = set()
+
+
+def _with_optimization(flag: str, operation, default):
+    try:
+        return operation()
+    except Exception as exc:  # noqa: BLE001
+        if flag not in _OPTIMIZATION_WARNINGS:
+            _OPTIMIZATION_WARNINGS.add(flag)
+            import logging
+
+            logging.getLogger(__name__).warning("%s failed; using default vision path: %s", flag, exc)
+        return default
+
+
+def estimate_scene(
+    obs: dict[str, Any],
+    *,
+    stereo_anchor_cache: dict | None = None,
+    use_part_det: bool = True,
+) -> dict[str, Any]:
     """Estimate 3D poses of tabletop parts and fixture seats from a wire observation.
 
     Parameters
@@ -3062,6 +3082,25 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         if not replaced:
             parts_out.append(lp)
 
+    # 8b. Learned part identity/size relabeling hook (default-on RC_PART_DET=1; set RC_PART_DET=0 to disable).
+    #     Relabels existing classical detections only; preserves all calibrated stereo 3D
+    #     part positions and fixture/seat poses, wrapped in _with_optimization fallback.
+    part_det_stats: dict[str, Any] | None = None
+    if use_part_det and os.environ.get("RC_PART_DET", "1") == "1":
+        def _run_part_det() -> dict[str, Any]:
+            from .part_det import apply_part_detector
+
+            return apply_part_detector(
+                parts_out,
+                stereo_images,
+                cams,
+                blobs_per_view,
+                step=obs.get("step"),
+                episode_id=obs.get("episode_id"),
+            )
+
+        part_det_stats = _with_optimization("RC_PART_DET", _run_part_det, None)
+
     # 9. Match target role by instruction + geometry/color/shape + goal presence
     _assign_roles(parts_out, seats, instruction, img_goal if use_goal else None, goal_cam)
 
@@ -3085,6 +3124,8 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         # onto the same pixels the model sees.
         "cameras": camera_output,
     }
+    if part_det_stats is not None:
+        result["part_det_stats"] = part_det_stats
     if os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
         result["cad_diagnostics"] = {
             "times_s": cad_refinement_times,
