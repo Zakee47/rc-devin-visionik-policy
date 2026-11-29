@@ -7,7 +7,8 @@ embodiment.py, 2f140.xml). Uses only NumPy and math (no MuJoCo at policy runtime
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -60,19 +61,6 @@ PAD_TIP_NUT_FLAT = 0.1353
 PAD_TIP_NUT_EDGE = 0.1372
 PAD_TIP_WASHER = 0.1329
 PAD_HALF_WIDTH_X = 0.0135
-
-# Team bracket, gripperframe and Gemini camera dimensions from the new engine:
-# embodiment.py:68-91, 142-150; 2f140.xml:68.
-GRIPPER_SPACER_M = V13.GRIPPER_SPACER_M
-BASE_MOUNT_Z_M = V13.GRIPPER_BASE_MOUNT_Z
-GRIPPERFRAME_Z_M = V13.GRIPPERFRAME_POS[2]
-TOOL0_TO_SITE_Z = float(V13.TOOL0_TO_GRIPPERFRAME_POS[2])
-
-CAMERA_HOUSING_HALF = np.asarray(V13.CAMERA_HOUSING_HALF, dtype=np.float64)
-CAMERA_HOUSING_POS = np.asarray(V13.CAMERA_HOUSING_POS, dtype=np.float64)
-WRIST_CAMERA_POS = np.array(V13.WRIST_CAMERA_POS_MOUNT, dtype=np.float64)
-WRIST_CAMERA_XYAXES = np.array(V13.WRIST_CAMERA_XYAXES_MOUNT, dtype=np.float64)
-
 
 def quat_to_mat(q: np.ndarray) -> np.ndarray:
     """Convert unit quaternion (w, x, y, z) to 3x3 rotation matrix."""
@@ -247,26 +235,58 @@ _LINK_STATIC = (
 # flange * tool0 = identity; verified against MuJoCo
 _R_FLANGE = quat_to_mat(np.array([0.5, -0.5, -0.5, -0.5]))
 _R_TOOL0 = _R_FLANGE @ quat_to_mat(np.array([0.5, 0.5, 0.5, 0.5]))
-_P_SITE_IN_TOOL0 = np.array([0.0, 0.0, TOOL0_TO_SITE_Z], dtype=np.float64)
-_R_TOOL_MOUNT = np.array([
-    [math.cos(V13.TOOL_MOUNT_YAW), -math.sin(V13.TOOL_MOUNT_YAW), 0.0],
-    [math.sin(V13.TOOL_MOUNT_YAW), math.cos(V13.TOOL_MOUNT_YAW), 0.0],
-    [0.0, 0.0, 1.0],
-], dtype=np.float64)
-_R_SITE_IN_TOOL0 = _R_TOOL_MOUNT @ quat_to_mat(np.asarray(V13.GRIPPERFRAME_QUAT))
-_P_CAMERA_IN_TOOL0 = _R_TOOL_MOUNT @ WRIST_CAMERA_POS
-_P_CAMERA_HOUSING_IN_TOOL0 = _R_TOOL_MOUNT @ CAMERA_HOUSING_POS
+@dataclass(frozen=True, eq=False)
+class Embodiment:
+    name: str
+    mount_yaw: float
+    wrist_parent: str
+    goal_q: tuple[float, ...]
+    stacked_goal_j6_delta: float
+    spawn_x: tuple[float, float]
+    spawn_y: tuple[float, float]
+    spawn_reach: float = 1.05
+    gripperframe_pos: tuple[float, float, float] = (0.0, 0.0, 0.0244 + 0.007 + 0.100)
+    gripperframe_quat: tuple[float, ...] = (0.7071, 0.0, 0.0, -0.7071)
+    wrist_pos: tuple[float, ...] = (0.0140, 0.1103, 0.0649)
+    wrist_xyaxes: tuple[float, ...] = (-1.0, 0.0, 0.0, 0.0, 0.92388, 0.38268)
+    wrist_fovy: float = V13.WRIST_CAMERA_FOVY
+    housing_pos: tuple[float, ...] = V13.CAMERA_HOUSING_POS
+    workspace_planes: tuple = tuple(V13.SAFETY_PLANES.items())
+    mount_rot: np.ndarray = field(init=False, repr=False)
+    tool_to_site_pos: np.ndarray = field(init=False, repr=False)
+    tool_to_site_rot: np.ndarray = field(init=False, repr=False)
+    tool_to_camera_pos: np.ndarray = field(init=False, repr=False)
+    tool_to_camera_rot: np.ndarray = field(init=False, repr=False)
+    tool_to_housing_pos: np.ndarray = field(init=False, repr=False)
 
-# Wrist camera orientation in tool0: engine embodiment.py:56-58, 75-82.
-_CAM_X = WRIST_CAMERA_XYAXES[:3]
-_CAM_Y = WRIST_CAMERA_XYAXES[3:6]
-_R_WRIST_CAM_IN_TOOL0 = _R_TOOL_MOUNT @ np.column_stack([_CAM_X, _CAM_Y, np.cross(_CAM_X, _CAM_Y)])
-TOOL0_TO_SITE_POS = _P_SITE_IN_TOOL0
-TOOL0_TO_SITE_ROT = _R_SITE_IN_TOOL0
-TOOL0_TO_CAMERA_POS = _P_CAMERA_IN_TOOL0
-TOOL0_TO_CAMERA_ROT = _R_WRIST_CAM_IN_TOOL0
-TOOL_MOUNT_ROT = _R_TOOL_MOUNT
-TOOL0_TO_CAMERA_HOUSING_POS = _P_CAMERA_HOUSING_IN_TOOL0
+    def __post_init__(self):
+        mount = _rot_z(self.mount_yaw)
+        x, y = np.asarray(self.wrist_xyaxes, dtype=np.float64).reshape(2, 3)
+        for name, array in (
+            ("mount_rot", mount),
+            ("tool_to_site_pos", np.asarray(self.gripperframe_pos, dtype=np.float64)),
+            ("tool_to_site_rot", mount @ quat_to_mat(np.asarray(self.gripperframe_quat))),
+            ("tool_to_camera_pos", mount @ np.asarray(self.wrist_pos, dtype=np.float64)),
+            ("tool_to_camera_rot", mount @ np.column_stack([x, y, np.cross(x, y)])),
+            ("tool_to_housing_pos", mount @ np.asarray(self.housing_pos, dtype=np.float64)),
+        ):
+            array.setflags(write=False)
+            object.__setattr__(self, name, array)
+
+    def goal_wrist_joints(self, *, stacked: bool = False) -> np.ndarray:
+        q = np.asarray(self.goal_q, dtype=np.float64).copy()
+        if stacked:
+            q[5] += self.stacked_goal_j6_delta
+        return q
+
+
+_SPAWN_Y = (-0.42 + V13.LAYOUT_SHIFT[1], 0.42 + V13.LAYOUT_SHIFT[1])
+OLD = Embodiment("old", 7.0 * math.pi / 8.0, "tool_mount", V13.HOME_Q, 0.0,
+                 (0.40 + V13.LAYOUT_SHIFT[0], V13.SAFETY_PLANES["front"][1]),
+                 (max(V13.SAFETY_PLANES["right"][1], _SPAWN_Y[0]), _SPAWN_Y[1]))
+NEW = Embodiment("new", 0.0, "tool0", (-0.5729, -1.8367, 1.9775, -1.9350, -1.1251, 1.8863), -0.4,
+                 (0.40 + V13.LAYOUT_SHIFT[0], 1.05 + V13.LAYOUT_SHIFT[0]), _SPAWN_Y)
+active_embodiment: ContextVar[Embodiment] = ContextVar("active_embodiment", default=OLD)
 
 
 @dataclass
@@ -283,8 +303,9 @@ class FKResult:
     camera_housing_pos: np.ndarray  # (3,) wrist camera collision box center
 
 
-def forward_kinematics(q: np.ndarray) -> FKResult:
+def forward_kinematics(q: np.ndarray, *, embodiment: Embodiment | None = None) -> FKResult:
     """Compute exact UR12e + 2F-140 forward kinematics for joint angles q (6,)."""
+    embodiment = active_embodiment.get() if embodiment is None else embodiment
     q = np.asarray(q, dtype=np.float64)
     p = np.array([0.0, 0.0, BASE_Z], dtype=np.float64)  # v13 port: base on the 0.187 m pedestal
     R = _R_BASE_INERTIA.copy()
@@ -303,9 +324,9 @@ def forward_kinematics(q: np.ndarray) -> FKResult:
 
     tool0_pos = p
     tool0_rot = R @ _R_TOOL0
-    ee_pos = tool0_pos + tool0_rot @ _P_SITE_IN_TOOL0
-    ee_rot = tool0_rot @ _R_SITE_IN_TOOL0
-    cam_pos = tool0_pos + tool0_rot @ _P_CAMERA_HOUSING_IN_TOOL0
+    ee_pos = tool0_pos + tool0_rot @ embodiment.tool_to_site_pos
+    ee_rot = tool0_rot @ embodiment.tool_to_site_rot
+    cam_pos = tool0_pos + tool0_rot @ embodiment.tool_to_housing_pos
 
     return FKResult(
         ee_pos=ee_pos,
@@ -325,15 +346,48 @@ def fk_pose(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return res.ee_pos, res.ee_rot
 
 
-def wrist_camera_pose(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def detect_embodiment(proprio: dict) -> tuple[Embodiment | None, tuple[float, float] | None]:
+    try:
+        q, xyz, quat = (np.asarray(proprio.get(key), dtype=np.float64)
+                        for key in ("joint_pos", "ee_pos", "ee_quat"))
+    except (TypeError, ValueError):
+        return None, None
+    if (q.shape != (6,) or xyz.shape != (3,) or quat.shape != (4,)
+            or not all(np.all(np.isfinite(v)) for v in (q, xyz, quat))
+            or not np.isclose(np.linalg.norm(quat), 1.0, atol=0.01, rtol=0.0)):
+        return None, None
+    measured_rot = quat_to_mat(quat)
+
+    def residual(embodiment):
+        predicted = forward_kinematics(q, embodiment=embodiment)
+        meters = np.linalg.norm(predicted.ee_pos - xyz)
+        cosine = (np.trace(predicted.ee_rot.T @ measured_rot) - 1.0) / 2.0
+        degrees = math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0))))
+        return max(float(meters) / 0.005, degrees / 2.0)
+
+    old, new = residual(OLD), residual(NEW)
+    if old < 1.0 and old < new and new >= 10.0 * old:
+        return OLD, (old, new)
+    if new < 1.0 and new < old and old >= 10.0 * new:
+        return NEW, (old, new)
+    return None, (old, new)
+
+
+def wrist_camera_pose(q: np.ndarray, *, embodiment: Embodiment | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Return (cam_pos_world, cam_rot_world) for the Gemini 336 wrist camera.
 
     Columns of cam_rot_world are OpenGL/MuJoCo camera axes: +X right, +Y up, -Z forward.
     """
-    res = forward_kinematics(q)
-    pos = res.tool0_pos + res.tool0_rot @ _P_CAMERA_IN_TOOL0
-    rot = res.tool0_rot @ _R_WRIST_CAM_IN_TOOL0
+    embodiment = active_embodiment.get() if embodiment is None else embodiment
+    res = forward_kinematics(q, embodiment=embodiment)
+    pos = res.tool0_pos + res.tool0_rot @ embodiment.tool_to_camera_pos
+    rot = res.tool0_rot @ embodiment.tool_to_camera_rot
     return pos, rot
+
+
+def goal_wrist_camera_pose(*, stacked: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    embodiment = active_embodiment.get()
+    return wrist_camera_pose(embodiment.goal_wrist_joints(stacked=stacked), embodiment=embodiment)
 
 
 def jacobian(q: np.ndarray, fk: FKResult | None = None) -> np.ndarray:
@@ -391,7 +445,7 @@ def safety_plane_margins(q: np.ndarray, fk: FKResult | None = None) -> dict[str,
     points = np.vstack((res.joint_pos_world, res.tool0_pos)) - base_offset
     return {
         name: float((sign * (points[:, axis] - bound)).min())
-        for name, (axis, bound, sign) in V13.SAFETY_PLANES.items()
+        for name, (axis, bound, sign) in active_embodiment.get().workspace_planes
     }
 
 

@@ -19,7 +19,7 @@ from typing import Any, Callable
 import numpy as np
 
 from . import v13_cell as V13  # v13 port
-from .kinematics import wrap_angle
+from .kinematics import active_embodiment, wrap_angle
 
 # Public fixture v3 geometry (from assets/fixture/fixture_v3.json, converted to metres)
 NOMINAL_FIXTURE_XY = np.array(V13.FIXTURE_ORIGIN_XY, dtype=np.float64)  # v13 port: was (0.70, 0.10)
@@ -561,13 +561,14 @@ def is_part_in_seat(part: PartEstimate, seat_id: str, scene: SceneEstimate) -> b
 
 
 def _in_reachable_table(pos: np.ndarray) -> bool:
+    embodiment = active_embodiment.get()
     x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
     r = math.hypot(x, y)
     return (
-        V13.SPAWN_X[0] <= x <= V13.SPAWN_X[1]
-        and V13.SPAWN_Y[0] <= y <= V13.SPAWN_Y[1]
+        embodiment.spawn_x[0] <= x <= embodiment.spawn_x[1]
+        and embodiment.spawn_y[0] <= y <= embodiment.spawn_y[1]
         and -0.04 <= z <= 0.25
-        and r <= V13.SPAWN_REACH
+        and r <= embodiment.spawn_reach
     )
 
 

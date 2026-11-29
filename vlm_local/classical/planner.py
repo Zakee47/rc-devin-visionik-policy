@@ -216,17 +216,21 @@ def _min_grip_for_part(part_model: str) -> float:
     return EMPTY_GRIPPER_THRESH
 
 
+def _with_optimization(owner, flag, operation, default):
+    try:
+        return operation()
+    except Exception as exc:
+        if not getattr(owner, "_optimization_warning_logged", False):
+            owner._optimization_warning_logged = True
+            LOG.warning("%s failed; using default planner path: %s", flag, exc)
+        return default
+
+
 class EpisodeController:
     """Step-driven closed-loop controller for one episode."""
 
     def _with_optimization(self, flag, operation, default):
-        try:
-            return operation()
-        except Exception as exc:
-            if not getattr(self, "_optimization_warning_logged", False):
-                self._optimization_warning_logged = True
-                LOG.warning("%s failed; using default planner path: %s", flag, exc)
-            return default
+        return _with_optimization(self, flag, operation, default)
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()

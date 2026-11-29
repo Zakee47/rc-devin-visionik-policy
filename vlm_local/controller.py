@@ -16,9 +16,8 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, PAD_TIP_WASHER, down_mat, fk_pose,
+from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, PAD_TIP_WASHER, active_embodiment, down_mat, fk_pose,
                                    nearest_pi_yaw)
-from .classical import v13_cell as V13
 from .classical.planner import EpisodeController, StepCommand, _min_grip_for_part
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
@@ -156,13 +155,14 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
         others = [p.position[:2] for p in (self.scene.parts if self.scene else [])
                   if float(np.linalg.norm(p.position[:2] - ref_xy)) > 0.02 and float(np.linalg.norm(p.position[:2] - (goal.target_xy if goal.target_xy is not None else ref_xy))) > 0.02]
         best, best_s = ref_xy + np.array([0.0, -0.09]), -1e9
+        embodiment = active_embodiment.get()
         for ang in np.linspace(0, 2 * math.pi, 16, endpoint=False):
             for r in (0.09, 0.11):
                 c = ref_xy + r * np.array([math.cos(ang), math.sin(ang)])
                 if (
-                    not (V13.SPAWN_X[0] <= c[0] <= V13.SPAWN_X[1]
-                         and V13.SPAWN_Y[0] <= c[1] <= V13.SPAWN_Y[1])
-                    or math.hypot(*c) > V13.SPAWN_REACH
+                    not (embodiment.spawn_x[0] <= c[0] <= embodiment.spawn_x[1]
+                         and embodiment.spawn_y[0] <= c[1] <= embodiment.spawn_y[1])
+                    or math.hypot(*c) > embodiment.spawn_reach
                 ):
                     continue
                 d_fix = self.scene.fixture_distance(c) if self.scene is not None else 0.2

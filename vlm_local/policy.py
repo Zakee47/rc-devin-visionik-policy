@@ -21,13 +21,17 @@ from .classical import v13_cell as V13
 from .classical.kinematics import (
     CONTROL_PERIOD_S,
     NUM_JOINTS,
+    OLD,
     SAFE_STEP_LIMIT,
     SAFETY_BOX_MARGIN_M,
     UNLEAN_APPROACH_J3_MIN,
+    active_embodiment,
+    detect_embodiment,
     forward_kinematics,
     govern_tool0_speed,
     safety_plane_margins,
 )
+from .classical.planner import _with_optimization
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, validate_and_ground
@@ -203,6 +207,7 @@ class VLMPolicy:
         self.use_fallback = fallback_to_hardcoded
         self.rule_first = rule_first
         self._ep: Any = None
+        self._embodiment = OLD
         self._ctrl: VLMEpisodeController | None = None
         self._last: tuple | None = None
         self._joint_servo: np.ndarray | None = None
@@ -221,6 +226,7 @@ class VLMPolicy:
 
     def load(self) -> None:
         self._ep, self._ctrl, self._last = None, None, None
+        self._embodiment = OLD
         self._joint_servo = None
         self._stereo_cache.clear()
         self._part_identity = None
@@ -304,8 +310,33 @@ class VLMPolicy:
         images = obs.get("images")
         if not isinstance(images, dict) or not images:  # warm-up request: hold
             return self._action(np.zeros(NUM_JOINTS), 1.0)
+        new_episode = self._ctrl is None or ep != self._ep or step == 0
+        if new_episode or (isinstance(step, int) and step > 0 and step % 50 == 0):
+            proprio = obs.get("proprio")
+            match, errors = _with_optimization(
+                self, "embodiment detection",
+                lambda: detect_embodiment(proprio if isinstance(proprio, dict) else {}),
+                (None, None),
+            )
+            if new_episode:
+                self._embodiment = match if match is not None else OLD
+                if match is None:
+                    LOG.warning("Embodiment undetermined at episode %s step %s; using old (residuals old/new: %s)",
+                                ep, step, errors)
+                else:
+                    LOG.info("Episode %s embodiment: %s (residuals old/new: %s)", ep, match.name, errors)
+            elif match is not self._embodiment:
+                LOG.warning("Embodiment mismatch at episode %s step %s; keeping %s (residuals old/new: %s)",
+                            ep, step, self._embodiment.name, errors)
+        token = active_embodiment.set(self._embodiment)
+        try:
+            return self._act_episode(obs, ep, step, new_episode)
+        finally:
+            active_embodiment.reset(token)
+
+    def _act_episode(self, obs, ep, step, new_episode):
         scene = None
-        if self._ctrl is None or ep != self._ep or step == 0:
+        if new_episode:
             self._ep = ep
             self.reset_stats()
             self._stereo_cache.clear()

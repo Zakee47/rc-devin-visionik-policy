@@ -30,14 +30,7 @@ import numpy as np
 from PIL import Image
 
 from . import v13_cell as V13  # v13 port
-from .kinematics import (
-    TOOL0_TO_CAMERA_POS,
-    TOOL0_TO_CAMERA_ROT,
-    TOOL0_TO_CAMERA_HOUSING_POS,
-    TOOL0_TO_SITE_POS,
-    TOOL0_TO_SITE_ROT,
-    TOOL_MOUNT_ROT,
-)
+from .kinematics import active_embodiment
 from .cad_pose import (
     load_cad_mesh,
     rotate_about_table,
@@ -71,7 +64,6 @@ TOP_CAMERA_XYAXES = (0.0, -1.0, 0.0, 1.0, 0.0, 0.0)
 TOP_CAMERA_FOVY = 55.0
 
 # Wrist camera rigid mount from new engine/rc_engine/embodiment.py:56-58, 75-82.
-WRIST_CAMERA_FOVY = V13.WRIST_CAMERA_FOVY  # v13 port: was 55.0
 
 # Printed fixture v3 geometry (metres, fixture-local: origin at footprint centre on z=0)
 FIXTURE_ORIGIN = (V13.FIXTURE_ORIGIN_XY[0], V13.FIXTURE_ORIGIN_XY[1], 0.0)  # v13 port: was (0.70, 0.10, 0.0), yaw 0
@@ -316,13 +308,14 @@ def _wrist_camera_from_proprio(proprio: dict[str, Any] | None, width: int = 640,
         return None
     p_w_ee = np.asarray(proprio["ee_pos"], float)
     R_w_ee = _quat_to_mat(proprio["ee_quat"])
-    p_t_ee = TOOL0_TO_SITE_POS
-    R_t_ee = TOOL0_TO_SITE_ROT
+    embodiment = active_embodiment.get()
+    p_t_ee = embodiment.tool_to_site_pos
+    R_t_ee = embodiment.tool_to_site_rot
     R_w_t = R_w_ee @ R_t_ee.T
     p_w_t = p_w_ee - R_w_t @ p_t_ee
-    p_w_c = p_w_t + R_w_t @ TOOL0_TO_CAMERA_POS
-    R_w_c = R_w_t @ TOOL0_TO_CAMERA_ROT
-    return Camera("wrist", p_w_c, R_w_c, WRIST_CAMERA_FOVY, width, height)
+    p_w_c = p_w_t + R_w_t @ embodiment.tool_to_camera_pos
+    R_w_c = R_w_t @ embodiment.tool_to_camera_rot
+    return Camera("wrist", p_w_c, R_w_c, embodiment.wrist_fovy, width, height)
 
 
 def _triangulate_rays(origins: list[np.ndarray], dirs: list[np.ndarray]) -> tuple[np.ndarray, float]:
@@ -425,16 +418,17 @@ def _ur12e_capsules(proprio: dict[str, Any] | None) -> list[tuple[np.ndarray, np
         p_ee = np.asarray(proprio["ee_pos"], float)
         R_ee = _quat_to_mat(proprio["ee_quat"])
         # tool0 frame
-        p_t_ee = TOOL0_TO_SITE_POS
-        R_t_ee = TOOL0_TO_SITE_ROT
+        embodiment = active_embodiment.get()
+        p_t_ee = embodiment.tool_to_site_pos
+        R_t_ee = embodiment.tool_to_site_rot
         R_t = R_ee @ R_t_ee.T
         p_t = p_ee - R_t @ p_t_ee
 
         # Bracket and camera are defined in tool_mount coordinates in embodiment.py.
-        mount_point = lambda point: TOOL_MOUNT_ROT @ np.asarray(point, dtype=float)
+        mount_point = lambda point: embodiment.mount_rot @ np.asarray(point, dtype=float)
         capsules.append((p_t + R_t @ mount_point([0.0, 0.0, 0.0]),
                          p_t + R_t @ mount_point([0.0, 0.135, 0.045]), 0.042))
-        housing_center = TOOL0_TO_CAMERA_HOUSING_POS
+        housing_center = embodiment.tool_to_housing_pos
         capsules.append((p_t + R_t @ mount_point([-0.045, 0.122, 0.052]),
                          p_t + R_t @ mount_point([0.045, 0.122, 0.052]), 0.028))
         capsules.append((p_t + R_t @ housing_center,

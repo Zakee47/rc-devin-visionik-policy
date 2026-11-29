@@ -13,6 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import v13_cell as V13
+from .kinematics import active_embodiment
 from . import vision as V
 
 
@@ -235,9 +236,10 @@ def _supported_center(camera, uv, height, mask, logits, poses):
     if xyz is None:
         return None
     x, y = xyz[:2]
-    if not (V13.SPAWN_X[0] - .027 <= x <= V13.SPAWN_X[1] + .027 and
-            V13.SPAWN_Y[0] - .027 <= y <= V13.SPAWN_Y[1] + .027 and
-            math.hypot(x, y) <= V13.SPAWN_REACH + .027):
+    embodiment = active_embodiment.get()
+    if not (embodiment.spawn_x[0] - .027 <= x <= embodiment.spawn_x[1] + .027 and
+            embodiment.spawn_y[0] - .027 <= y <= embodiment.spawn_y[1] + .027 and
+            math.hypot(x, y) <= embodiment.spawn_reach + .027):
         return None
     span = _projected_span(camera, xyz, mask)
     maximum = .075 if model is None else (
