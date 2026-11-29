@@ -603,11 +603,11 @@ class EpisodeController:
     def _nbv_resolve_target(self, goal: GoalSpec, *, grip: float = 0.75) -> Iterator[StepCommand]:
         """NBV v3: policy-observable stereo trigger + Mask R-CNN wrist masks + twin silhouette margin gate.
 
-        Default-off (RC_WRIST_NBV=1). Wrapped in _with_optimization so any failure falls back
+        Default-on (RC_WRIST_NBV=1; opt out via RC_WRIST_NBV=0). Wrapped in _with_optimization so any failure falls back
         transparently to the default 88da04e planner path. Never overwrites calibrated stereo
         or fixture/seat poses.
         """
-        if os.environ.get("RC_WRIST_NBV", "0") != "1":
+        if os.environ.get("RC_WRIST_NBV", "1") != "1":
             return
         if id(goal) in self._nbv_resolved_goals:
             return
@@ -763,7 +763,7 @@ class EpisodeController:
         self._nbv_resolved_goals.add(id(goal))
         # Never overwrite side-camera fixture/seat poses or any valid stereo/calibrated pose;
         # commit only when no valid stereo pose existed and the margin gate passed.
-        if committed_hyp is not None and not NBV.has_valid_stereo_pose(pre_nbv_part):
+        if committed_hyp is not None and not NBV.has_valid_stereo_pose(pre_nbv_part, scene=self.scene):
             self._nbv_commits += 1
             best_est = committed_hyp.to_part_estimate()
             self.tracker.reset_part()
@@ -797,7 +797,7 @@ class EpisodeController:
                 if self.tracker.part_count >= min_samples:
                     break
             yield self._emit_hold(grip, want_vision=True)
-        if os.environ.get("RC_WRIST_NBV", "0") == "1":
+        if os.environ.get("RC_WRIST_NBV", "1") == "1":
             yield from self._nbv_resolve_target(goal, grip=grip)
 
     def _get_filtered_fixture(self) -> tuple[dict[str, np.ndarray], float, np.ndarray]:
@@ -1357,7 +1357,7 @@ class EpisodeController:
             axis = normalize(np.array([0.5 * w_out[0], 0.5 * w_out[1], -0.866], dtype=np.float64))
         else:
             axis = normalize(axis)
-        if outward_xy is None and os.environ.get("RC_WRIST_NBV", "0") == "1":
+        if outward_xy is None and os.environ.get("RC_WRIST_NBV", "1") == "1":
             ax_h = np.array([float(axis[0]), float(axis[1]), 0.0], dtype=np.float64)
             if float(np.linalg.norm(ax_h)) > 0.15:
                 w_out = normalize(ax_h)
