@@ -32,7 +32,7 @@ from .classical.kinematics import (
     safety_plane_margins,
 )
 from .classical.planner import _with_optimization
-from .classical.real_arm_safe import limit_contact_target
+from .classical.real_arm_safe import CONTACT_LAG_M, CONTACT_TARGET_M, PICKUP_LAG_M, PICKUP_TARGET_M, limit_contact_target
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, plan_washer_bolt, validate_and_ground, washer_bolt_relation
@@ -368,10 +368,18 @@ class VLMPolicy:
         safety = getattr(self._ctrl, "real_arm_safety", None)
         if safety is not None:
             max_speed = min(max_speed, 0.40)
-            if safety.seating:
-                limited, backed_off = limit_contact_target(q_ref, q_ref + dq, q_measured)
+            if safety.seating or safety.pickup_contact:
+                limited, backed_off = limit_contact_target(
+                    q_ref, q_ref + dq, q_measured,
+                    target_error=PICKUP_TARGET_M if safety.pickup_contact else CONTACT_TARGET_M,
+                    backoff_error=PICKUP_LAG_M if safety.pickup_contact else CONTACT_LAG_M,
+                )
                 if backed_off:
-                    self._ctrl._log("real_arm_contact_backoff")
+                    if safety.pickup_contact:
+                        self._ctrl._log("real_arm_pickup_backoff")
+                    else:
+                        safety.backoffs += 1
+                        self._ctrl._log("real_arm_contact_backoff")
                 dq = limited - q_ref
         action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref,
                               joint_servo=self._joint_servo, phase=phase, speed_guard_count=self._speed_guard_scaled,

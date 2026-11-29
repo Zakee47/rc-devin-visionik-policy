@@ -1583,6 +1583,9 @@ class EpisodeController:
         rot_insert: np.ndarray,
     ) -> Iterator[StepCommand]:
         """Vertical descent into bore_m16 with proprio contact-stall detection and spiral search."""
+        if self.real_arm_safety is not None:
+            yield from self.real_arm_safety.descend(self, s_ins, rot_insert, wrist_up=True)
+            return
         # Spiral XY offsets (metres) in case vision/grasp offset puts tip slightly on bore rim
         offsets = (
             (0.0, 0.0),
@@ -1891,6 +1894,11 @@ class EpisodeController:
         des_y_yaw: float,
     ) -> Iterator[StepCommand]:
         """Descend nut into hex_m30 with proprio contact-stall detection and yaw/XY seating wiggle."""
+        if self.real_arm_safety is not None:
+            y_site = np.array([math.cos(des_y_yaw), math.sin(des_y_yaw), 0.0])
+            rot_place = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), y_site)
+            yield from self.real_arm_safety.descend(self, s_place, rot_place)
+            return
         # Try nominal pose first, then small yaw wiggles (+-7 deg, +-13 deg) and +-3 mm XY offsets
         trials = (
             (0.0, 0.0, 0.0),

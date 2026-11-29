@@ -149,6 +149,8 @@ class PlacementV2Mixin:
             if meta.get("target_rejected"):
                 continue
             yield from self._grip_hold(0.0, steps=14, early_stop=True)
+            if self.real_arm_safety is not None:
+                self.motion_phase = "transit"
             cur_p, cur_r = fk_pose(self.q_target)
             yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], 0.27]), cur_r, 0.0, pos_speed=0.022, settle=2)
             if self.proprio["gripper"] < min_grip or self.proprio["gripper"] > 0.72:

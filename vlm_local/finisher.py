@@ -140,7 +140,8 @@ class PlacementFinisher:
         yield from self._approach(plan, held, fixture_xy)
         yield from self._refine_held(plan, held)
         released_ok = False
-        for attempt in range(self.max_release_tries):
+        release_tries = min(self.max_release_tries, 1) if getattr(c, "real_arm_safety", None) else self.max_release_tries
+        for attempt in range(release_tries):
             yield from self._descend_with_search(plan, attempt)
             chk = self._check_alignment(plan)
             chk["attempt"] = attempt
@@ -149,7 +150,7 @@ class PlacementFinisher:
             if chk["ok"]:
                 released_ok = True
                 break
-            if attempt + 1 < self.max_release_tries:
+            if attempt + 1 < release_tries:
                 yield from self._lift_and_correct(plan, chk)
         # release (also when we ran out of tries: the post-release check + re-grasp handle the rest)
         yield from c._grip_hold(plan["g_release"], steps=12, early_stop=True)
@@ -212,6 +213,7 @@ class PlacementFinisher:
     # ---------------------------------------------------------------- motion
     def _approach(self, p: dict, held: HeldPart, fixture_xy: np.ndarray) -> Iterator[StepCommand]:
         c = self.c
+        safety = getattr(c, "real_arm_safety", None)
         if p["kind"] == "bolt":
             p["s_transit"] = yield from c._execute_bolt_transfer(
                 held.model, p["seat_id"], fixture_xy, p["fyaw"], p["s_pre"], p["s_end"], p["rot"], p["part_center"],
@@ -220,6 +222,8 @@ class PlacementFinisher:
         else:
             yield from c._move_cartesian(p["s_transit"], p["rot"], 0.0, pos_speed=0.025, rot_speed=0.16, settle=2)
             yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3)
+        if safety is not None:
+            c.motion_phase = "contact"
 
     def _refine_held(self, p: dict, held: HeldPart) -> Iterator[StepCommand]:
         """Look at the held part from the side cameras at the pre-insert pose: if perception sees it off the expected place
@@ -263,6 +267,13 @@ class PlacementFinisher:
         """Vertical descent with proprio stall detection; on a stall lift, move to the next search point, retry.
         The search pattern (xy ring radii) is scaled from the bore/pocket clearance and chamfer; nuts also try +-yaw."""
         c = self.c
+        safety = getattr(c, "real_arm_safety", None)
+        if safety is not None:
+            offset = yield from safety.descend(
+                c, p["s_end"], self._rot_for(p, 0.0), wrist_up=p["wrist_up"], depth_tol=self.tol.depth,
+            )
+            p["last_offset"] = (*offset, 0.0) if offset is not None else None
+            return
         pts = search_pattern(p["clearance"], p["chamfer"], attempt)
         trials: list[tuple[float, float, float]] = [(ox, oy, 0.0) for ox, oy in pts]
         if p["kind"] == "nut":
@@ -368,6 +379,8 @@ class PlacementFinisher:
     # ---------------------------------------------------------------- retreat + verification
     def _retreat(self, p: dict) -> Iterator[StepCommand]:
         c = self.c
+        if getattr(c, "real_arm_safety", None) is not None:
+            c.motion_phase = "transit"
         if p["kind"] == "bolt":
             yield from c._move_cartesian(p["s_transit"], p["rot"], p["g_release"], pos_speed=0.025, settle=1, wrist_up=True)
         else:
