@@ -46,14 +46,15 @@ Example: Grab the washer second from the right.
 {"kind":"washer","field":"left_mm","pick":"second_max","support":"not_requested"}"""
 
 
+DIRECTION_CUE = r"(?:[- ](?:faces?|facing|points?|pointing))?[- ]"
 END_ORIENTATION = {
     "head_down": re.compile(
-        r"\bon (?:its|the) head\b|\bhead(?:[- ](?:facing|pointing))?[- ]down\b"
-        r"|\bhead (?:at|on) the bottom\b|\btip (?:facing |pointing )?up\b"
+        rf"\bon (?:its|the) head\b|\bhead{DIRECTION_CUE}down\b"
+        rf"|\bhead (?:at|on) the bottom\b|\btip{DIRECTION_CUE}up\b"
     ),
     "head_up": re.compile(
-        r"\bon (?:its|the) tip\b|\bhead(?:[- ](?:facing|pointing))?[- ]up\b"
-        r"|\bhead uppermost\b|\btip (?:facing |pointing )?down\b"
+        rf"\bon (?:its|the) tip\b|\bhead{DIRECTION_CUE}up\b"
+        rf"|\bhead uppermost\b|\btip{DIRECTION_CUE}down\b"
     ),
 }
 UPRIGHT = re.compile(r"\b(?:stand\w*|upright|vertical\w*)\b")

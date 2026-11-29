@@ -93,6 +93,17 @@ class CodePlannerTest(unittest.TestCase):
                 self.assertEqual(ground_orientation(phrase, Goal("P6"), self.parts), Goal("P6", expected))
         self.assertEqual(ground_orientation("stand it on its head", Goal("P9"), self.parts), Goal("P9"))
 
+    def test_direction_cues_override_an_opposite_proposal(self):
+        for end in ("head", "tip"):
+            for verb in ("", " points", " pointing", " faces", " facing"):
+                for direction in ("up", "down"):
+                    with self.subTest(end=end, verb=verb, direction=direction):
+                        expected = "head_up" if (end == "head") == (direction == "up") else "head_down"
+                        opposite = "head_down" if expected == "head_up" else "head_up"
+                        result = ground_orientation(f"Place the bolt so its {end}{verb} {direction}.",
+                                                    Goal("P6", opposite), self.parts)
+                        self.assertEqual(result, Goal("P6", expected))
+
     def test_intent_executor_validates_fields_and_resolves_the_middle_candidate(self):
         intent = {"kind": "washer", "field": "size", "pick": "median", "support": "not_requested"}
         program = compile_intent(json.dumps(intent))

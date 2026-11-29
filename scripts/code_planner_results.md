@@ -75,12 +75,12 @@ For fresh inference, pre-stage the [Qwen2.5-Coder-1.5B-Instruct Q4_K_M GGUF](htt
 | Qwen code | 30.7% / 50.0% / 14.1% | 0.0% | 12.5% / 66.7% / 8.3% | 0.0% |
 | Qwen code + contact grounding | 30.7% / 62.5% / 23.4% | 0.0% | 12.5% / 75.0% / 12.5% | 12.5% |
 | Qwen typed intent | 73.4% / 84.4% / 57.8% | 100.0% | 51.4% / 91.7% / 43.1% | 75.0% |
-| Qwen typed intent + contact grounding | 73.4% / 93.8% / 67.2% | 100.0% | 51.4% / 100.0% / 51.4% | 100.0% |
+| Qwen typed intent + contact grounding | 73.4% / 96.9% / 70.3% | 100.0% | 51.4% / 100.0% / 51.4% | 100.0% |
 | GPT-4.1-mini code (cached reference) | 96.9% / 87.5% / 84.4% | 50.0% | Not run | Not run |
 
 Local methods and the proxy scored 192 original and 72 held-out decisions; the composition slices each contain four phrases × six scenes. The cached hosted reference used three generations per phrase. The final fetch and search of the policy repo's remote branches found only the prototype size rule, not the main session's generalized rule. The existing fixture-specific selectors are not that new rule, so the comparator remains the labeled proxy.
 
-The revised typed planner got **24/24 joint decisions in each composition slice** with contact grounding, versus **18/24** held-out for typed intent alone. This does not imply 100% generalization: across all held-out requests the grounded model got 51.4% joint, frequently confusing size, spatial position and tray distance. Local code fell back on 48/192 original and 36/72 held-out decisions; the final typed planner fell back on 6/192 original and 0/72 held-out decisions. Its one rejected original intent assigned head support to a nut. The first typed schema was stronger overall on the original split (78.1% joint with contact grounding), but worse on composition (25.0%); we did not evaluate it on the held-out split.
+The revised typed planner got **24/24 joint decisions in each composition slice** with contact grounding, versus **18/24** held-out for typed intent alone. The grounding pass also corrected the original “head points up” case, where all six scenes received a valid but reversed model orientation. This does not imply 100% generalization: across all held-out requests the grounded model got 51.4% joint, frequently confusing size, spatial position and tray distance. Local code fell back on 48/192 original and 36/72 held-out decisions; the final typed planner fell back on 6/192 original and 0/72 held-out decisions. Its one rejected original intent assigned head support to a nut. The first typed schema was stronger overall on the original split (78.1% joint with contact grounding), but worse on composition (25.0%); we did not evaluate it on the held-out split.
 
 | Compute | Median generation time | Peak process memory |
 |---|---:|---:|
