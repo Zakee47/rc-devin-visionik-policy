@@ -30,6 +30,8 @@ from .kinematics import (
     SAFE_STEP_LIMIT,
     UNLEAN_APPROACH_J3_MIN,
     BoundedDampedIK,
+    axis_angle_to_mat,
+    clearance_penalty,
     closest_hex_yaw,
     compute_safe_delta,
     down_mat,
@@ -38,9 +40,11 @@ from .kinematics import (
     normalize,
     quat_to_mat,
     rot_error,
+    safety_configuration_ok,
     site_rot_from_zx,
     site_rot_from_zy,
     slerp_rot,
+    unwrap_near,
     wrap_angle,
 )
 from .scene_interface import (
@@ -62,6 +66,66 @@ from .scene_interface import (
 StepCommand = tuple[np.ndarray, float, bool]
 WRIST_REFINE_ENABLED = os.environ.get("RC_FIX_WRIST_REFINE", "0") == "1"
 WRIST_HOVER_HEIGHT_M = 0.100
+HIGH_TRANSIT_Z = 0.24
+TRAY_FAST_CARRY_MIN_Z = 0.25
+
+
+def _fast_path_enabled() -> bool:
+    return os.environ.get("RC_FAST_PATH", "1") == "1"
+
+
+def _precise_place_enabled() -> bool:
+    return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
+
+
+def _nearest_high_wrist_goal(q_goal, q_start):
+    if min(fk_pose(q_start)[0][2], fk_pose(q_goal)[0][2]) < HIGH_TRANSIT_Z:
+        return q_goal
+    wrapped = unwrap_near(q_goal, q_start)
+    candidate = q_goal.copy()
+    candidate[5] = wrapped[5]
+    return candidate
+
+
+def _shorter_tray_hover(ik, pos, yaw, q_start, q_hover):
+    if min(pos[2], fk_pose(q_start)[0][2]) < HIGH_TRANSIT_Z:
+        return None
+    travel = np.abs(q_hover - q_start)
+    if travel[5] < max(np.max(travel[:5]), math.pi / 2):
+        return None
+    yaw = wrap_angle(yaw + math.pi)
+    solved = ik.solve(pos, down_mat(yaw), q_start)
+    alternative = _nearest_high_wrist_goal(solved.q, q_start)
+    alternative_travel = np.abs(alternative - q_start)
+    if (
+        not solved.converged
+        or solved.clearance_pen != 0.0
+        or np.max(np.abs(alternative[:5] - q_hover[:5])) > 0.10
+        or np.max(alternative_travel) >= np.max(travel) - 0.25
+    ):
+        return None
+    if any(
+        not (safety_configuration_ok(q) and clearance_penalty(q) == 0.0
+             and fk_pose(q)[0][2] >= HIGH_TRANSIT_Z - 0.001)
+        for q in np.linspace(q_start, alternative, 9)
+    ):
+        return None
+    return alternative, yaw
+
+
+def _level_lying_bolt_at_insertion(rot, geom):
+    rise = 0.5 * (geom["across_flats"] - geom["diameter"])
+    span = geom["length"] + 0.5 * geom["head_height"]
+    return rot @ axis_angle_to_mat(np.array([0.0, 1.0, 0.0]), math.asin(rise / span))
+
+
+def _tray_carry_spacing(target_z: float, measured_z: float, goal_z: float) -> tuple[float, float]:
+    if (
+        _fast_path_enabled()
+        and min(target_z, measured_z, goal_z) >= TRAY_FAST_CARRY_MIN_Z
+    ):
+        return 0.056, 0.28
+    return 0.028, 0.18
 
 # Measured Robotiq 2F-140 empty-closed proprio reading is ~0.073; held parts read higher:
 #   M16 bolt (16mm) ~ 0.22, M30 bolt (30mm) ~ 0.32, M30 nut flat (46mm) ~ 0.42, washer (62mm) ~ 0.53
@@ -339,7 +403,7 @@ class EpisodeController:
                 wrist_up=wrist_up,
             )
 
-    def _move_to_vantage(self, grip: float = 0.75) -> Iterator[StepCommand]:
+    def _move_to_vantage(self, grip: float = 0.75, *, goal: GoalSpec | None = None) -> Iterator[StepCommand]:
         """Move arm high over +y / fixture side on the standard wrist-down branch."""
         cur_p, _ = fk_pose(self.q_target)
         if cur_p[2] < 0.28:
@@ -350,6 +414,20 @@ class EpisodeController:
         # Solve near HOME_Q so we cleanly reset to the standard elbow-up wrist-down branch when empty
         q_v = self.ik.solve(vantage_pos, vantage_rot, HOME_Q).q
         q_cur = self.q_target.copy()
+        fallback = None
+        if _fast_path_enabled():
+            q_v = _nearest_high_wrist_goal(q_v, q_cur)
+            if goal is not None and cur_p[2] >= HIGH_TRANSIT_Z and abs(float(q_v[5] - q_cur[5])) > math.pi / 2:
+                alt = q_v.copy()
+                alt[5] = wrap_angle(float(q_v[5] + math.pi))
+                alt = _nearest_high_wrist_goal(alt, q_cur)
+                if (
+                    abs(float(alt[5] - q_cur[5])) < abs(float(q_v[5] - q_cur[5]))
+                    and safety_configuration_ok(alt)
+                    and clearance_penalty(alt) == 0.0
+                ):
+                    fallback = q_v
+                    q_v = alt
         if q_cur[4] * q_v[4] < 0.0:
             q_mid = 0.5 * (q_cur + q_v)
             q_mid[1] = min(float(q_mid[1]), -1.55)
@@ -357,6 +435,11 @@ class EpisodeController:
             yield from self._move_joint(q_mid, grip, settle=0, want_vision=False)
         yield from self._move_joint(q_v, grip, settle=2, want_vision=False)
         yield self._emit_hold(grip, want_vision=True)
+        if fallback is not None:
+            part = self._select(goal)
+            if part is None or part.confidence < 0.45 or part.raw_kind != goal.part_model:
+                yield from self._move_joint(fallback, grip, settle=2, want_vision=False)
+                yield self._emit_hold(grip, want_vision=True)
 
     # ------------------------------------------------------------------ perception helpers
 
@@ -466,6 +549,13 @@ class EpisodeController:
         # 2. Move to hover above part (no need to run vision during transit before arrival)
         hover_pos = np.array([grasp_pos[0], grasp_pos[1], hover_z], dtype=np.float64)
         q_hover = self.ik.solve(hover_pos, grasp_rot, self.q_target).q
+        fast_hover_yaw = None
+        if _fast_path_enabled():
+            q_hover = _nearest_high_wrist_goal(q_hover, self.q_target)
+            if goal.seat_id == "tray" and meta["mode"] != "leaning":
+                shorter = _shorter_tray_hover(self.ik, hover_pos, meta["grasp_yaw"], self.q_target, q_hover)
+                if shorter is not None:
+                    q_hover, fast_hover_yaw = shorter
         hover_motion = self._move_joint(q_hover, g_open, settle=2, want_vision=False)
         if goal.seat_id == "bore_m16":
             hover_motion = self._bolt_transit_motion(hover_motion)
@@ -543,7 +633,8 @@ class EpisodeController:
                             spread_mm=round(spread * 1000.0, 1),
                         )
         seats, fyaw, _ = self._get_filtered_fixture()
-        grasp_pos, grasp_rot, g_open, hover_z, meta = compute_grasp_fn(part, seats, fyaw, self._cur_ee_yaw())
+        ref_yaw = self._cur_ee_yaw() if fast_hover_yaw is None else fast_hover_yaw
+        grasp_pos, grasp_rot, g_open, hover_z, meta = compute_grasp_fn(part, seats, fyaw, ref_yaw)
         if wrist_refine:
             hover_z = max(float(part.position[2]) + WRIST_HOVER_HEIGHT_M, float(grasp_pos[2]) + 0.08)
         grasp_pos = grasp_pos + r_off
@@ -780,8 +871,11 @@ class EpisodeController:
 
             place_rot = down_mat(place_yaw)
             above_tray = np.array([float(tray_xyz[0]), float(tray_xyz[1]), lift_z], dtype=np.float64)
+            carry_pos_step, carry_rot_step = _tray_carry_spacing(
+                fk_pose(self.q_target)[0][2], self.proprio["ee_pos"][2], lift_z,
+            )
             yield from self._move_cartesian(
-                above_tray, place_rot, 0.0, pos_speed=0.028, rot_speed=0.18, settle=2
+                above_tray, place_rot, 0.0, pos_speed=carry_pos_step, rot_speed=carry_rot_step, settle=2
             )
 
             # Re-verify still holding part before lowering
@@ -1002,10 +1096,10 @@ class EpisodeController:
         for attempt in range(3):
             self.tracker.reset_part()
             if attempt > 0:
-                yield from self._bolt_transit_motion(self._move_to_vantage(grip=0.55))
+                yield from self._bolt_transit_motion(self._move_to_vantage(grip=0.55, goal=goal))
             yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=3)
             if self.tracker.filtered_part() is None:
-                yield from self._move_to_vantage(grip=0.55)
+                yield from self._move_to_vantage(grip=0.55, goal=goal)
                 yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
 
             part = self.tracker.filtered_part()
@@ -1070,6 +1164,8 @@ class EpisodeController:
             # z_site horizontal along +x_fixture (from tray toward block)
             approach_xy = np.array([math.cos(fyaw), math.sin(fyaw), 0.0], dtype=np.float64)
             rot_insert = site_rot_from_zx(approach_xy, np.array([0.0, 0.0, -1.0]))
+            if _precise_place_enabled() and meta["part"].pose_hint == "lying":
+                rot_insert = _level_lying_bolt_at_insertion(rot_insert, geom)
             offset_s_to_b = rot_insert @ p_s_b
 
             # Keep lowest pad edge >= top_z + 2 mm
