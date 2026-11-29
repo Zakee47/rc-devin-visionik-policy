@@ -1511,17 +1511,44 @@ def detect_wrist_target_mask(
     }
 
 
+RIGHT_WRIST_NEAR_FIXTURE_OR_LEANING_INVALID: bool = True
+RIGHT_WRIST_FIXTURE_FACE_THRESH_M: float = 0.050
+
+
+def _dist_to_fixture_face_m(pos_xy: np.ndarray, scene: Any | None) -> float | None:
+    """Euclidean XY distance from `pos_xy` to the nearest detected fixture face, or None."""
+    if scene is None:
+        return None
+    fx_xy = getattr(scene, "fixture_xy", None)
+    if fx_xy is None:
+        return None
+    fx_arr = np.asarray(fx_xy, dtype=np.float64).reshape(-1)
+    if fx_arr.size < 2 or not bool(np.all(np.isfinite(fx_arr[:2]))):
+        return None
+    yaw = float(getattr(scene, "fixture_yaw", 0.0) or 0.0)
+    dx = float(pos_xy[0]) - float(fx_arr[0])
+    dy = float(pos_xy[1]) - float(fx_arr[1])
+    c, s = math.cos(yaw), math.sin(yaw)
+    lx = c * dx + s * dy
+    ly = -s * dx + c * dy
+    qx = max(float(V.FIXTURE_XM) - lx, 0.0, lx - float(V.FIXTURE_X1))
+    qy = max(float(V.FIXTURE_Y0) - ly, 0.0, ly - float(V.FIXTURE_Y1))
+    return float(math.hypot(qx, qy))
+
+
 def has_valid_stereo_pose(
     part: Any | None,
     *,
     disagreement_thresh_m: float = 0.050,
+    scene: Any | None = None,
 ) -> bool:
     """Return True iff `part` already carries a valid multi-view stereo/calibrated pose.
 
     Add-only NBV rule: NBV may only add a pose when no valid stereo/calibrated pose of the
-    target exists. It never replaces one (regardless of `missing_left` or fixture observation),
-    unless the stereo pose fails its own validity checks (non-finite position, invalid Z,
-    zero confidence, <2 camera views, or per-view triangulation disagreement above threshold).
+    target exists. It never replaces one unless the stereo pose fails its own validity checks
+    (non-finite position, invalid Z, zero confidence, <2 camera views, per-view triangulation
+    disagreement above threshold, or a no-left `right+wrist` pose that is leaning or within
+    50 mm of a detected fixture face).
     """
     if part is None:
         return False
@@ -1540,8 +1567,15 @@ def has_valid_stereo_pose(
     if len(views) < 2:
         return False
     disagree = float(ex.get("per_view_disagreement_m") or 0.0)
-    if not math.isfinite(disagree) or disagree > disagreement_thresh_m:
+    if not math.isfinite(disagree):
         return False
+    if RIGHT_WRIST_NEAR_FIXTURE_OR_LEANING_INVALID and "left" not in views:
+        pose_label = str(getattr(part, "pose_hint", "") or getattr(part, "pose_class", "") or "")
+        if pose_label == "leaning":
+            return False
+        dist_face = _dist_to_fixture_face_m(pos_arr[:2], scene)
+        if dist_face is not None and dist_face <= RIGHT_WRIST_FIXTURE_FACE_THRESH_M:
+            return False
     return True
 
 
@@ -1557,7 +1591,7 @@ def should_trigger_stereo_nbv(
     Fires ONLY when no valid multi-view stereo/calibrated pose exists for the target
     (missing target, <2 views, or stereo pose fails its own validity checks).
     """
-    if has_valid_stereo_pose(selected_part, disagreement_thresh_m=disagreement_thresh_m):
+    if has_valid_stereo_pose(selected_part, disagreement_thresh_m=disagreement_thresh_m, scene=scene):
         return False, "valid_stereo_selected", selected_part
 
     if scene is None:
@@ -1578,25 +1612,32 @@ def should_trigger_stereo_nbv(
     def _stereo_rank(p: Any) -> tuple[int, int, float]:
         ex = getattr(p, "extra", None) or {}
         views = set(ex.get("views") or [])
-        valid = 1 if has_valid_stereo_pose(p, disagreement_thresh_m=disagreement_thresh_m) else 0
+        valid = 1 if has_valid_stereo_pose(p, disagreement_thresh_m=disagreement_thresh_m, scene=scene) else 0
         return (valid, len(views), float(getattr(p, "confidence", 0.0)))
 
     best = max(matched, key=_stereo_rank)
-    if has_valid_stereo_pose(best, disagreement_thresh_m=disagreement_thresh_m):
+    if has_valid_stereo_pose(best, disagreement_thresh_m=disagreement_thresh_m, scene=scene):
         return False, "valid_stereo_ok", best
 
     ex = getattr(best, "extra", None) or {}
     views = set(ex.get("views") or [])
     disagree = float(ex.get("per_view_disagreement_m") or 0.0)
     conf = float(getattr(best, "confidence", 0.0))
-    pose_hint = str(getattr(best, "pose_hint", "") or "")
+    pose_hint = str(getattr(best, "pose_hint", "") or getattr(best, "pose_class", "") or "")
 
     if len(views) < 2:
         if "right" in views and pose_hint == "leaning" and conf >= 0.75:
             return False, "right_leaning_high_conf", best
         return True, "missing_left" if "left" not in views else "single_view", best
-    if not math.isfinite(disagree) or disagree > disagreement_thresh_m:
+    if not math.isfinite(disagree):
         return True, f"disagreement_{disagree*1000:.1f}mm", best
+    if RIGHT_WRIST_NEAR_FIXTURE_OR_LEANING_INVALID and "left" not in views:
+        if pose_hint == "leaning":
+            return True, "no_left_leaning", best
+        pos_arr = np.asarray(getattr(best, "position", [0.0, 0.0, 0.0]), dtype=np.float64).reshape(-1)
+        dist_face = _dist_to_fixture_face_m(pos_arr[:2], scene)
+        if dist_face is not None and dist_face <= RIGHT_WRIST_FIXTURE_FACE_THRESH_M:
+            return True, f"no_left_near_fixture_{dist_face*1000:.0f}mm", best
     return True, "stereo_invalid", best
 
 
