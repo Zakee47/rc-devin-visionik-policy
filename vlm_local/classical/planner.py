@@ -57,6 +57,7 @@ from .scene_interface import (
     SceneEstimate,
     TemporalSceneFilter,
     has_trusted_identity,
+    in_reachable_table,
     is_part_in_seat,
     parse_task_goals,
     select_target_part,
@@ -1066,6 +1067,9 @@ class EpisodeController:
         directions = []
         for yaw in np.arange(8) * (math.pi / 4.0):
             direction = np.array([math.cos(yaw), math.sin(yaw)])
+            landing_center = np.r_[xy + (0.5 * fall + sweep) * direction, geom["lying_radius"]]
+            if not in_reachable_table(landing_center):
+                continue
             corridor = xy + np.linspace(-approach, fall, 12)[:, None] * direction
             clearance = min(scene.fixture_distance(point) - 0.06 for point in corridor)
             for other in other_parts:

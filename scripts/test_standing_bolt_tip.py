@@ -8,7 +8,7 @@ import numpy as np
 
 from vlm_local.classical.kinematics import HOME_Q, active_embodiment
 from vlm_local.classical.planner import EpisodeController, _standing_bolt_for_tip
-from vlm_local.classical.scene_interface import FASTENER_GEOM, PartEstimate, SceneEstimate
+from vlm_local.classical.scene_interface import FASTENER_GEOM, PartEstimate, SceneEstimate, in_reachable_table
 
 
 class StandingBoltTipTest(unittest.TestCase):
@@ -66,6 +66,15 @@ class StandingBoltTipTest(unittest.TestCase):
         self.ctrl.scene.parts.append(neighbor)
         self.assertIsNone(self.ctrl._standing_bolt_tip_path(self.bolt, self.geom))
         self.ctrl.ik.solve.assert_not_called()
+
+    def test_tip_keeps_landing_inside_target_search(self):
+        self.bolt.position[:] = [active_embodiment.get().spawn_x[1] - 0.01, -0.20, 0.061]
+        self.ctrl.scene.fixture_distance = Mock(return_value=0.20)
+        with patch("vlm_local.classical.planner.safety_configuration_ok", return_value=True):
+            _, _, end, _ = self.ctrl._standing_bolt_tip_path(self.bolt, self.geom)
+        direction = (end[:2] - self.bolt.position[:2]) / 0.035
+        landing_offset = 0.5 * (self.geom["length"] + self.geom["head_height"]) + 0.035
+        self.assertTrue(in_reachable_table(np.r_[self.bolt.position[:2] + landing_offset * direction, 0.023]))
 
     def test_no_motion_when_ik_is_unsafe(self):
         with patch("vlm_local.classical.planner.safety_configuration_ok", return_value=False):

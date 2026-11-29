@@ -560,7 +560,7 @@ def is_part_in_seat(part: PartEstimate, seat_id: str, scene: SceneEstimate) -> b
     return False
 
 
-def _in_reachable_table(pos: np.ndarray) -> bool:
+def in_reachable_table(pos: np.ndarray) -> bool:
     embodiment = active_embodiment.get()
     x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
     r = math.hypot(x, y)
@@ -630,7 +630,7 @@ def select_target_part(
         for p in scene.parts
         if p.kind == goal.part_kind
         and p.confidence >= min_confidence
-        and _in_reachable_table(p.position)
+        and in_reachable_table(p.position)
         and not _is_forbidden(p)
         and (not ignore_seated or not is_part_in_seat(p, goal.seat_id, scene))
     ]
@@ -641,7 +641,7 @@ def select_target_part(
             for p in scene.parts
             if p.kind == goal.part_kind
             and p.confidence >= 0.15
-            and _in_reachable_table(p.position)
+            and in_reachable_table(p.position)
             and not _is_forbidden(p)
             and (not ignore_seated or not is_part_in_seat(p, goal.seat_id, scene))
         ]
