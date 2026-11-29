@@ -33,6 +33,7 @@ from ..plan import washer_bolt_relation
 from ..washer_size import washer_size_enabled
 from . import v13_cell as V13  # v13 port
 from .kinematics import active_embodiment
+from .scene_interface import fixture_bolt_refit_requested
 from .washer_grasp import WASHER_GEOMETRY
 from .cad_pose import (
     load_cad_mesh,
@@ -2514,6 +2515,8 @@ def _assign_roles(
     instruction: str,
     goal_img: np.ndarray | None,
     goal_cam: Camera | None,
+    *,
+    fixture_bolt_refit: bool = False,
 ) -> None:
     """Assign `role` ('target', 'decoy', 'clutter') and optional `target_seat` to parts."""
     text = (instruction or "").lower()
@@ -2524,6 +2527,7 @@ def _assign_roles(
     wants_bolt = "bolt" in text
     wants_nut = "nut" in text
     wants_smaller_bolt = ("smaller" in text) and wants_bolt
+    wants_shorter_bolt = fixture_bolt_refit and "shorter bolt" in text
     wants_larger_bolt = (("larger" in text) or ("bigger" in text)) and wants_bolt
     wants_near_tray = ("nearer the tray" in text) or ("nearest the tray" in text) or ("closer to the tray" in text)
     wants_near_robot = ("nearer the robot" in text) or ("closer to the robot" in text)
@@ -2543,6 +2547,7 @@ def _assign_roles(
     tray_xy = np.asarray(seats.get("tray", [0.63, 0.10, 0.004])[:2], float)
 
     def _pick_best(cands: list[int], prefer_small: bool = False, prefer_large: bool = False,
+                   prefer_short: bool = False,
                    prefer_near_tray: bool = False, prefer_near_robot: bool = False,
                    prefer_color: str | None = None) -> int | None:
         if not cands:
@@ -2564,12 +2569,16 @@ def _assign_roles(
             attr = 0.0
             if prefer_small:
                 attr = -size_val
+            elif prefer_short:
+                attr = -kp.length if kp is not None else -math.inf
             elif prefer_large:
                 attr = size_val
             elif prefer_near_tray:
                 attr = -d_tray
             elif prefer_near_robot:
                 attr = -d_rob
+            if fixture_bolt_refit and (prefer_small or prefer_short):
+                return (col_ok, attr, moved_score, float(p["confidence"]))
             return (col_ok, moved_score, attr, float(p["confidence"]))
 
         return max(cands, key=key_fn)
@@ -2603,6 +2612,7 @@ def _assign_roles(
             b_idxs,
             prefer_small=wants_smaller_bolt,
             prefer_large=wants_larger_bolt,
+            prefer_short=wants_shorter_bolt,
             prefer_near_tray=wants_near_tray,
             prefer_near_robot=wants_near_robot,
             prefer_color=bolt_color,
@@ -2658,6 +2668,25 @@ def _with_optimization(flag: str, operation, default):
         return default
 
 
+def _refit_relabeled_fixture_bolt(part, source, cams, view_ctxs, fixture_xyyaw):
+    if part["kind"] != "bolt_m16x50" or part["pose"] != "on_edge":
+        return
+    init_xyz, blobs, near_negy = source
+    if not blobs:
+        return
+    ref_blob = blobs.get("right") or next(iter(blobs.values()))
+    fit = _fit_candidate_3d(
+        init_xyz, ref_blob.color_family, ref_blob.sub_color, blobs, cams, view_ctxs, fixture_xyyaw,
+        allow_leaning=near_negy, part_id=part["kind"], refine_wall_pose=True,
+    )
+    if (fit is None or fit["iou"] < 0.45
+            or np.linalg.norm(np.asarray(part["position"])[:2] - fit["position"][:2]) > 0.04):
+        return
+    part.update(pose=fit["pose"], position=fit["position"].tolist(), axis=fit["axis"].tolist(), yaw=fit["yaw"])
+    if "lean_face_normal" in fit:
+        part["lean_face_normal"] = fit["lean_face_normal"]
+
+
 def estimate_scene(
     obs: dict[str, Any],
     *,
@@ -2700,6 +2729,9 @@ def estimate_scene(
     proprio = obs.get("proprio") or {}
     instruction = str(obs.get("instruction") or "")
     washer_bolt = washer_bolt_relation(instruction) is not None
+    fixture_bolt_refit = fixture_bolt_refit_requested(instruction)
+    refit_bolt = fixture_bolt_refit and use_part_det
+    pose_sources = {}
 
     # 1. Analytical robot capsules for self-occlusion masking
     capsules = _ur12e_capsules(proprio)
@@ -3097,6 +3129,8 @@ def estimate_scene(
                             "cad_runtime_s": float(fit.get("cad_runtime_s", 0.0)),
                             "cad_proposed": fit.get("cad_proposed"),
                         })
+                    if refit_bolt:
+                        pose_sources[id(prev)] = (init_xyz, blobs_map, near_negy)
                 dup = True
                 break
         if not dup:
@@ -3130,6 +3164,8 @@ def estimate_scene(
                     "cad_proposed": fit.get("cad_proposed"),
                 })
             parts_out.append(part_out)
+            if refit_bolt:
+                pose_sources[id(part_out)] = (init_xyz, blobs_map, near_negy)
 
     # 8. Dedicated leaning-bolt check on fixture -y face (catches grey M16 leaning bolts
     #    whose head/shank sits closely against the -y face and is hidden in `left`)
@@ -3178,9 +3214,19 @@ def estimate_scene(
             )
 
         part_det_stats = _with_optimization("RC_PART_DET", _run_part_det, None)
+        if refit_bolt and part_det_stats is not None:
+            for part in parts_out:
+                source = pose_sources.get(id(part))
+                if source is not None:
+                    _with_optimization(
+                        "RC_FIXTURE_BOLT_REFIT",
+                        lambda: _refit_relabeled_fixture_bolt(part, source, cams, view_ctxs, fixture_xyyaw),
+                        None,
+                    )
 
     # 9. Match target role by instruction + geometry/color/shape + goal presence
-    _assign_roles(parts_out, seats, instruction, img_goal if use_goal else None, goal_cam)
+    _assign_roles(parts_out, seats, instruction, img_goal if use_goal else None, goal_cam,
+                  fixture_bolt_refit=fixture_bolt_refit)
 
     # Sort parts: targets first, then by descending confidence
     parts_out.sort(key=lambda p: (0 if p.get("role") == "target" else 1, -float(p["confidence"])))

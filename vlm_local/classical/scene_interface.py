@@ -465,6 +465,13 @@ class GoalSpec:
     colour_hint: str | None = None
 
 
+def fixture_bolt_refit_requested(instruction: str) -> bool:
+    if os.environ.get("RC_FIXTURE_BOLT_REFIT", "1") != "1":
+        return False
+    words = set(re.findall(r"\w+", instruction.lower()))
+    return {"bolt", "nut", "hole", "pocket"} <= words and "washer" not in words
+
+
 def parse_task_goals(obs: dict[str, Any]) -> list[GoalSpec]:
     """Infer goal list strictly from public `task_id` and `instruction`."""
     task_id = str(obs.get("task_id") or "").strip().lower()

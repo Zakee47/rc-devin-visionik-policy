@@ -58,6 +58,7 @@ from .scene_interface import (
     PartEstimate,
     SceneEstimate,
     TemporalSceneFilter,
+    fixture_bolt_refit_requested,
     has_trusted_identity,
     in_reachable_table,
     is_part_in_seat,
@@ -100,6 +101,13 @@ def _fast_path_enabled() -> bool:
 
 def _precise_place_enabled() -> bool:
     return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
+
+
+def _matches_flat_bolt_track(anchor: PartEstimate, candidate: PartEstimate) -> bool:
+    return (
+        candidate.raw_kind == anchor.raw_kind and candidate.pose_hint == "lying"
+        and float(np.linalg.norm(candidate.position[:2] - anchor.position[:2])) <= 0.08
+    )
 
 
 def _stand_tray_requested(instruction: str) -> bool:
@@ -829,11 +837,12 @@ class EpisodeController:
         grip: float = 0.75,
         min_samples: int = 1,
         max_wait: int = 5,
+        accept=None,
     ) -> Iterator[StepCommand]:
         """Collect filtered vision observations of `goal`'s target part without moving."""
         for _ in range(max_wait):
             cand = self._select(goal)
-            if cand is not None:
+            if cand is not None and (accept is None or accept(cand)):
                 self.tracker.update_part(cand)
                 if self.tracker.part_count >= min_samples:
                     break
@@ -881,6 +890,7 @@ class EpisodeController:
         compute_grasp_fn,
         *,
         attempt: int = 0,
+        keep_flat_bolt_track: bool = False,
     ) -> Iterator[StepCommand]:
         """Hover over target, refine pose with vision, then descend watching for nudges.
 
@@ -891,6 +901,11 @@ class EpisodeController:
         self.motion_phase = "transit"
         part = self.tracker.filtered_part()
         assert part is not None
+        anchor = part if keep_flat_bolt_track and part.pose_hint == "lying" else None
+
+        def accept(candidate):
+            return anchor is None or _matches_flat_bolt_track(anchor, candidate)
+
         seats, fyaw, _ = self._get_filtered_fixture()
         ref_yaw = self._cur_ee_yaw()
         grasp_pos, grasp_rot, g_open, hover_z, meta = compute_grasp_fn(part, seats, fyaw, ref_yaw)
@@ -933,17 +948,18 @@ class EpisodeController:
 
         # 3. Collect 1 clean close-range frame at hover (arm settled; avoids redundant identical renders)
         self.tracker.reset_part()
-        yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=3)
+        observe_options = {"accept": accept} if anchor is not None else {}
+        yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=3, **observe_options)
 
         refined = self.tracker.filtered_part()
         if os.environ.get("RC_FIX_TARGET_GATE", "0") == "1" and refined is None:
             yield from self._move_to_vantage(grip=g_open)
-            yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=4)
+            yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=4, **observe_options)
             refined = self.tracker.filtered_part()
             if refined is None:
                 self._last_grasp_meta = {"target_rejected": True}
                 return
-        if refined is not None and refined.confidence >= 0.45 and not _lost_bolt_hover_mask(part, refined):
+        if refined is not None and accept(refined) and refined.confidence >= 0.45 and not _lost_bolt_hover_mask(part, refined):
             # Keep original estimate if hover view was degraded/occluded by the gripper itself
             if (
                 os.environ.get("RC_FIX_TARGET_GATE", "0") == "1"
@@ -960,6 +976,7 @@ class EpisodeController:
                 candidates = [
                     p for p in self.scene.parts
                     if p.kind == "bolt"
+                    and accept(p)
                     and (not getattr(goal, "part_model", None) or p.raw_kind == goal.part_model)
                     and "wrist" in (p.extra.get("views") or [])
                     and p.confidence >= 0.55
@@ -1058,7 +1075,7 @@ class EpisodeController:
                     if do_check_now and (k_step == 1):
                         checked_mid = True
                         live = self._select(goal, min_confidence=0.60)
-                        if live is not None:
+                        if live is not None and accept(live):
                             shift = float(np.linalg.norm(live.position[:2] - part.position[:2]))
                             if shift > 0.025 and live.confidence >= 0.65:
                                 nudged = True
@@ -1090,9 +1107,9 @@ class EpisodeController:
             )
             yield self._emit_hold(g_open, want_vision=True)
             self.tracker.reset_part()
-            yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=4)
+            yield from self._observe_target(goal, grip=g_open, min_samples=1, max_wait=4, **observe_options)
             updated = self.tracker.filtered_part()
-            if updated is not None:
+            if updated is not None and accept(updated):
                 part = updated
             seats, fyaw, _ = self._get_filtered_fixture()
             grasp_pos, grasp_rot, g_open, hover_z, meta = compute_grasp_fn(part, seats, fyaw, self._cur_ee_yaw())
@@ -1635,6 +1652,9 @@ class EpisodeController:
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["bore_m16"])
         min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
+        fixture_refit = (goal.part_model == "bolt_m16x50" and goal.seat_id == "bore_m16"
+                         and fixture_bolt_refit_requested(str(self.obs.get("instruction") or "")))
+        hover_options = {"keep_flat_bolt_track": True} if fixture_refit else {}
 
         for attempt in range(3):
             self.tracker.reset_part()
@@ -1680,7 +1700,7 @@ class EpisodeController:
 
             # 2. Hover, refine, descend onto lying bolt shank
             yield from self._hover_and_descend_with_nudge_watch(
-                goal, self._compute_lying_m16_grasp, attempt=attempt
+                goal, self._compute_lying_m16_grasp, attempt=attempt, **hover_options,
             )
             meta = self._last_grasp_meta
             if meta.get("target_rejected"):
@@ -1776,6 +1796,8 @@ class EpisodeController:
             yield from self._bolt_transit_motion(self._move_to_vantage(grip=0.65))
             still_out = self._select(goal, min_confidence=0.60, ignore_seated=True)
             if still_out is not None and float(still_out.position[1]) < 0.05:
+                if fixture_refit and float(np.linalg.norm(still_out.position[:2] - seat_xyz[:2])) >= 0.25:
+                    return
                 # Target small bolt fell back onto the -y table -> retry!
                 continue
             return
