@@ -35,6 +35,7 @@ from .classical.planner import _with_optimization
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, validate_and_ground
+from .washer_size import resolve_washer_size, retain_washer_tracks, washer_size_enabled
 
 TRACKING_ERROR_LIMIT_RAD = 0.03
 UNLEAN_APPROACH_TRACKING_LIMIT_RAD = 0.10
@@ -341,6 +342,7 @@ class VLMPolicy:
             self._ep = ep
             self.reset_stats()
             self._stereo_cache.clear()
+            self._washer_tracks = []
             scene = self._estimate(obs, for_planner=True)
             goals = self._plan(obs, scene)
             self._ctrl = VLMEpisodeController(obs, goals)
@@ -389,7 +391,13 @@ class VLMPolicy:
             raw_scene = V.estimate_scene(obs, **kw)
             if isinstance(raw_scene, dict) and isinstance(raw_scene.get("part_det_stats"), dict):
                 self.part_det_model_calls = int(raw_scene["part_det_stats"].get("model_calls", 0))
-            return normalize_scene(raw_scene)
+            scene = normalize_scene(raw_scene)
+            if washer_size_enabled(str(obs.get("instruction") or "")):
+                if for_planner:
+                    self._washer_tracks = [p for p in scene.parts if "washer_table_od_m" in p.extra]
+                else:
+                    retain_washer_tracks(self._washer_tracks, scene.parts)
+            return scene
         except Exception:  # noqa: BLE001
             self.vision_errors += 1
             return None
@@ -405,12 +413,12 @@ class VLMPolicy:
         try:
             recognized = False
             if self.rule_first:
-                rule_plan = self.fallback.plan(ctx)
+                rule_plan = resolve_washer_size(self.fallback.plan(ctx), ctx)
                 recognized = self.fallback.recognizes(ctx.obs)
                 if recognized and self.fallback.is_grounded(rule_plan, ctx):
                     plan = rule_plan
             if plan is None:
-                plan = self.planner.plan(ctx)
+                plan = resolve_washer_size(self.planner.plan(ctx), ctx)
             self.planner_calls = list(plan.calls)
             if getattr(plan, "legacy_goals", None) is not None:
                 goals = list(plan.legacy_goals)
@@ -427,7 +435,7 @@ class VLMPolicy:
             err, problems = f"{type(e).__name__}: {str(e)[:160]}", [f"planner error"]
         used_fallback = False
         if not goals and self.use_fallback and not isinstance(self.planner, HardcodedPlanner):
-            fb = rule_plan if rule_plan is not None else self.fallback.plan(ctx)
+            fb = rule_plan if rule_plan is not None else resolve_washer_size(self.fallback.plan(ctx), ctx)
             goals, used_fallback = list(fb.legacy_goals), True  # type: ignore[attr-defined]
         self.plan_info = {
             "planner": plan.source if plan is not None else getattr(self.planner, "name", "?"),

@@ -62,7 +62,6 @@ PAD_TIP_NUT_EDGE = 0.1372
 PAD_TIP_WASHER = 0.1329
 PAD_HALF_WIDTH_X = 0.0135
 
-
 @dataclass(frozen=True)
 class GripperGeometry:
     model: str = "robotiq_2f140"
@@ -83,6 +82,14 @@ class GripperGeometry:
 
 
 ROBOTIQ_2F140 = GripperGeometry()
+
+# (Unloaded jaw gap in m, target opening, unloaded readback, deepest pad in m).
+# Both published embodiments use this 2F-140 linkage and the same gripperframe.
+_2F140_WASHER_JAWS = (
+    (.021, .26514, .26203, .13746),
+    (.027, .30326, .30015, .13708),
+    (.034, .34802, .34491, .13652),
+)
 
 def quat_to_mat(q: np.ndarray) -> np.ndarray:
     """Convert unit quaternion (w, x, y, z) to 3x3 rotation matrix."""
@@ -276,6 +283,7 @@ class Embodiment:
     workspace_planes: tuple = tuple(V13.SAFETY_PLANES.items())
     gripper: GripperGeometry = ROBOTIQ_2F140
     bolt_transit_z: float = 0.275
+    washer_jaws: tuple[tuple[float, float, float, float], ...] = _2F140_WASHER_JAWS
     mount_rot: np.ndarray = field(init=False, repr=False)
     tool_to_site_pos: np.ndarray = field(init=False, repr=False)
     tool_to_site_rot: np.ndarray = field(init=False, repr=False)

@@ -63,6 +63,7 @@ from .scene_interface import (
     parse_task_goals,
     select_target_part,
 )
+from .washer_grasp import washer_grasp
 
 # Step command yielded by the generator: (dq_6, gripper_01, want_vision_next_step)
 StepCommand = tuple[np.ndarray, float, bool]
@@ -968,6 +969,8 @@ class EpisodeController:
         grasp_pos, grasp_rot, g_open, hover_z, meta = grasp
         if wrist_refine:
             hover_z = max(float(part.position[2]) + WRIST_HOVER_HEIGHT_M, float(grasp_pos[2]) + 0.08)
+        if meta.get("washer_grasp") is not None:
+            r_off[2] = 0.
         grasp_pos = grasp_pos + r_off
 
         # Re-align at hover if refined xy shifted > 4 mm
@@ -1075,12 +1078,18 @@ class EpisodeController:
     ) -> tuple[np.ndarray, np.ndarray, float, float, dict[str, Any]]:
         pos = part.position
         if goal.part_kind == "washer":
+            grasp = (washer_grasp(part.raw_kind)
+                     if goal.seat_id == "tray" and not getattr(goal, "relation", None) else None)
             geom = FASTENER_GEOM["washer_m33"]
             grasp_yaw = nearest_pi_yaw(fyaw, ref_yaw)
-            z_tip = (max(float(pos[2]) - 0.5 * geom["thickness"], 0.0)
+            z_tip = (grasp.reach + grasp.clearance if grasp is not None else
+                     max(float(pos[2]) - 0.5 * geom["thickness"], 0.0)
                      + active_embodiment.get().gripper.pad_tip_washer + 0.0015)
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
-            return grasp_pos, down_mat(grasp_yaw), 0.82, 0.24, {"mode": "washer", "grasp_yaw": grasp_yaw}
+            meta = {"mode": "washer", "grasp_yaw": grasp_yaw}
+            if grasp is not None:
+                meta["washer_grasp"] = grasp
+            return grasp_pos, down_mat(grasp_yaw), 0.82, 0.24, meta
 
         # Bolt (M30x60 or generic)
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m30x100"])
@@ -1134,7 +1143,7 @@ class EpisodeController:
     def _execute_tray_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
         gripper = active_embodiment.get().gripper
         max_attempts = 4
-        min_grip = self._min_grip_for_part(goal.part_model)
+        legacy_min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(max_attempts):
@@ -1168,10 +1177,13 @@ class EpisodeController:
             if meta.get("target_rejected"):
                 continue
             mode = meta["mode"]
+            grasp = meta.get("washer_grasp")
+            close = grasp.close if grasp is not None else 0.
+            min_grip = grasp.min_hold if grasp is not None else legacy_min_grip
 
             # 3. Close gripper
             close_steps = 16 if goal.part_kind == "washer" else 14
-            yield from self._grip_hold(0.0, steps=close_steps, early_stop=True, want_vision=False)
+            yield from self._grip_hold(close, steps=close_steps, early_stop=True, want_vision=False)
             self.motion_phase = "transit"
 
             # 4. Lift and verify grasp purely via proprio gripper reading
@@ -1180,7 +1192,7 @@ class EpisodeController:
             yield from self._move_cartesian(
                 np.array([cur_p[0], cur_p[1], lift_z], dtype=np.float64),
                 cur_r,
-                0.0,
+                close,
                 pos_speed=0.026,
                 settle=1,
             )
@@ -1213,7 +1225,7 @@ class EpisodeController:
                     (carry_pos_step, carry_rot_step),
                 )
             yield from self._move_cartesian(
-                above_tray, place_rot, 0.0, pos_speed=carry_pos_step, rot_speed=carry_rot_step, settle=2
+                above_tray, place_rot, close, pos_speed=carry_pos_step, rot_speed=carry_rot_step, settle=2
             )
 
             # Re-verify still holding part before lowering
@@ -1224,7 +1236,7 @@ class EpisodeController:
             # 6. Lower gently into tray
             self.motion_phase = "contact"
             if goal.part_kind == "washer":
-                drop_z = TRAY_FLOOR_Z + 0.006 + gripper.pad_tip_washer
+                drop_z = TRAY_FLOOR_Z + 0.006 + (grasp.reach if grasp is not None else gripper.pad_tip_washer)
             elif mode == "standing":
                 drop_z = TRAY_FLOOR_Z + 0.036 + gripper.pad_tip_bolt_m30
             elif mode == "leaning":
@@ -1234,7 +1246,7 @@ class EpisodeController:
 
             lower_pos = np.array([float(tray_xyz[0]), float(tray_xyz[1]), drop_z], dtype=np.float64)
             yield from self._move_cartesian(
-                lower_pos, place_rot, 0.0, pos_speed=0.018, max_step=0.040, settle=2
+                lower_pos, place_rot, close, pos_speed=0.018, max_step=0.040, settle=2
             )
 
             # 7. Release and retract straight up

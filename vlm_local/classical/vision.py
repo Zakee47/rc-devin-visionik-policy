@@ -29,6 +29,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from ..washer_size import washer_size_enabled
 from . import v13_cell as V13  # v13 port
 from .kinematics import active_embodiment
 from .cad_pose import (
@@ -3153,6 +3154,9 @@ def estimate_scene(
                 blobs_per_view,
                 step=obs.get("step"),
                 episode_id=obs.get("episode_id"),
+                washer_size=washer_size_enabled(instruction),
+                wrist_image=img_wrist,
+                ensure_wrist_blobs=_ensure_wrist_segmented,
             )
 
         part_det_stats = _with_optimization("RC_PART_DET", _run_part_det, None)

@@ -339,6 +339,119 @@ class PartDetEstimator:
         return results
 
 
+_WASHER_OD = {"washer_m12": .024, "washer_m16": .030, "washer_m20": .037, "washer_m33": .060}
+
+
+def _disc_iou(a, abox, b, bbox) -> float:
+    ax, ay, ar, at = abox
+    bx, by, br, bt = bbox
+    x, y, r, t = max(ax, bx), max(ay, by), min(ar, br), min(at, bt)
+    if x >= r or y >= t:
+        return 0.
+    overlap = np.count_nonzero(a[y-ay:t-ay, x-ax:r-ax] & b[y-by:t-by, x-bx:r-bx])
+    return overlap / max(1, np.count_nonzero(a) + np.count_nonzero(b) - overlap)
+
+
+def _table_circle(mask, bbox, cam, thickness):
+    border = np.pad(mask, 1)
+    inside = border[:-2, 1:-1] & border[2:, 1:-1] & border[1:-1, :-2] & border[1:-1, 2:]
+    ys, xs = np.nonzero(mask & ~inside)
+    if len(xs) < 8:
+        return None
+    rays = np.column_stack(((xs+bbox[0]+.5-cam.cx)/cam.f,
+                            -(ys+bbox[1]+.5-cam.cy)/cam.f, -np.ones(len(xs)))) @ cam.mat.T
+    if np.any(abs(rays[:, 2]) < 1e-6):
+        return None
+    depths = (thickness-cam.pos[2])/rays[:, 2]
+    if np.any(depths <= 0):
+        return None
+    xy = (cam.pos + depths[:, None]*rays)[:, :2]
+    xy -= xy.mean(axis=0)
+    coeff, _, rank, _ = np.linalg.lstsq(np.column_stack((2*xy, np.ones(len(xy)))),
+                                         np.square(xy).sum(axis=1), rcond=None)
+    if rank != 3:
+        return None
+    radii = np.linalg.norm(xy - coeff[:2], axis=1)
+    od = 2*float(radii.mean())
+    return (od, float(radii.std())/(od/2)) if .015 <= od <= .085 else None
+
+
+def _disc_blocked(mask, bbox, others, cam):
+    x, y, r, t = bbox
+    if (x == 0 and mask[:, 0].any() or y == 0 and mask[0].any()
+            or r == cam.width and mask[:, -1].any() or t == cam.height and mask[-1].any()):
+        return True
+    padded = np.pad(mask, 1)
+    adjacent = (padded[1:-1, 1:-1] | padded[:-2, 1:-1] | padded[2:, 1:-1]
+                | padded[1:-1, :-2] | padded[1:-1, 2:])
+    adjacency = np.pad(adjacent, 1)
+    adjacency[0, 1:-1], adjacency[-1, 1:-1] = mask[0], mask[-1]
+    adjacency[1:-1, 0], adjacency[1:-1, -1] = mask[:, 0], mask[:, -1]
+    return any(_disc_iou(adjacency, (x-1, y-1, r+1, t+1), d.mask, d.bbox) > 0 for d in others)
+
+
+def _washer_relabels(parts, dets_by_view, cams, blobs_per_view, wrist_evidence=None):
+    evidence = {}
+    unresolved = {i for i, p in enumerate(parts) if p.get("shape") in ("nut", "washer")}
+    blocked_right = set()
+    for view in ("right", "wrist", "left"):
+        eligible = unresolved if view == "right" else unresolved & blocked_right
+        if not eligible or view not in cams:
+            continue
+        if view == "wrist" and wrist_evidence is not None:
+            dets, blobs = wrist_evidence()
+        else:
+            dets, blobs = dets_by_view.get(view, ()), blobs_per_view.get(view, ())
+        cam = cams[view]
+        if view == "right":
+            for i in eligible:
+                p = parts[i]
+                u, v, depth = (float(x[0]) for x in cam.project(np.asarray([p["position"]])))
+                if (depth <= .08 or not (0 <= u < cam.width and 0 <= v < cam.height)
+                        or ("right" not in p.get("views", ()) and p.get("occluded"))):
+                    blocked_right.add(i)
+        if not blobs or not any(d.label in _WASHER_OD for d in dets):
+            continue
+        discs = [(d, V._fill_holes_2d(d.mask)) for d in dets]
+        claims = {}
+        for i in sorted(eligible):
+            part = parts[i]
+            u, v, depth = (float(x[0]) for x in cam.project(np.asarray([part["position"]])))
+            if depth <= .08:
+                continue
+            blob = min(blobs, key=lambda b: math.hypot(b.centroid_uv[0]-u, b.centroid_uv[1]-v))
+            if math.hypot(blob.centroid_uv[0]-u, blob.centroid_uv[1]-v) > 18:
+                continue
+            disc = V._fill_holes_2d(blob.mask_crop)
+            score, idx = max((_disc_iou(disc, blob.bbox, m, d.bbox), j)
+                             for j, (d, m) in enumerate(discs))
+            if score >= .30 and discs[idx][0].label in _WASHER_OD:
+                claims.setdefault(idx, []).append((i, score))
+        for idx, matched in claims.items():
+            if len(matched) != 1:
+                continue
+            i, overlap = matched[0]
+            d, disc = discs[idx]
+            if _disc_blocked(disc, d.bbox, (other for j, other in enumerate(dets) if j != idx), cam):
+                if view == "right":
+                    blocked_right.add(i)
+                continue
+            fit = _table_circle(disc, d.bbox, cam, .005 if d.label == "washer_m33" else .003)
+            if fit is None:
+                continue
+            od, residual = fit
+            if residual > .24:
+                continue
+            consistency = abs(od / _WASHER_OD[d.label] - 1)
+            weight = overlap * d.score / (1 + 5*residual + 2*consistency)
+            evidence[i] = view
+            unresolved.remove(i)
+            parts[i].update(kind=d.label, shape="washer", part_det_score=round(float(d.score), 4),
+                            part_det_views=[view], washer_table_od_m=od, washer_od_view=view,
+                            washer_od_support=weight)
+    return evidence
+
+
 def apply_part_detector(
     parts_out: list[dict[str, Any]],
     stereo_images: dict[str, np.ndarray | None],
@@ -348,6 +461,9 @@ def apply_part_detector(
     step: Any = None,
     episode_id: Any = None,
     detector: PartDetEstimator | None = None,
+    washer_size: bool = False,
+    wrist_image: np.ndarray | None = None,
+    ensure_wrist_blobs=None,
 ) -> dict[str, Any]:
     """Relabel existing classical detections using Mask R-CNN (identity & size only).
 
@@ -373,6 +489,16 @@ def apply_part_detector(
         }
 
     dets_by_view = det.predict_views_cached(active_imgs, step=step, episode_id=episode_id)
+
+    def wrist_evidence():
+        if wrist_image is None or ensure_wrist_blobs is None or blobs_per_view is None:
+            return (), ()
+        ensure_wrist_blobs()
+        predictions = det.predict_views_cached({"wrist": wrist_image}, step=step, episode_id=episode_id)
+        return predictions.get("wrist", ()), blobs_per_view.get("wrist", ())
+
+    washer_matches = (_washer_relabels(parts_out, dets_by_view, cams, blobs_per_view or {}, wrist_evidence)
+                      if washer_size else {})
 
     # Strict unambiguous mask containment per view:
     # - A classical part's projected centroid must fall strictly inside exactly 1 mask.
@@ -408,12 +534,14 @@ def apply_part_detector(
             else:
                 blocked_ambiguous += 1
 
-    relabeled = 0
+    relabeled = len(washer_matches)
     blocked_extent = 0
     blocked_uncovered = 0
     uncovered = getattr(det, "uncovered_classes", DEFAULT_UNCOVERED_CLASSES)
 
     for pidx, part in enumerate(parts_out):
+        if pidx in washer_matches:
+            continue
         cur_kind = part.get("kind")
         if cur_kind in uncovered:
             blocked_uncovered += 1
@@ -458,6 +586,7 @@ def apply_part_detector(
         "blocked_ambiguous": blocked_ambiguous,
         "blocked_extent": blocked_extent,
         "blocked_uncovered": blocked_uncovered,
+        **({"washer_od_views": list(washer_matches.values())} if washer_size else {}),
     }
 
 

@@ -83,7 +83,9 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                     and matches_seat_size(p.raw_kind, goal.seat_id)
                     and not (ignore_seated and goal.seat_id and is_part_in_seat(p, goal.seat_id, self.scene))]
             same = [p for p in pool if p.raw_kind == goal.part_model]
-            if goal.part_kind == "bolt" and same:
+            if goal.selector == "washer-size":
+                pool, radius = same, 0.025
+            elif goal.part_kind == "bolt" and same:
                 pool, radius = same, 0.5
             else:
                 radius = TRACK_RADIUS
