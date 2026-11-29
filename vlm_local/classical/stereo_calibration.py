@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,9 @@ from . import vision as v
 
 SIDES = ("left", "right")
 LIMITS = np.array([0.015] * 3 + [np.deg2rad(1.5)] * 3)
+WIDE_REACH = np.array([4.] * 3 + [4. / 1.5] * 3)
 FIXTURE_STEPS = np.array([0.012, 0.012, np.deg2rad(5.0)])
+LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -19,6 +22,7 @@ class TableFit:
     points: np.ndarray
     pixels: np.ndarray
     offsets: np.ndarray
+    wide: bool = False
 
 
 def _table_hits(camera, pixels):
@@ -74,7 +78,7 @@ def _project(camera, points):
     return np.column_stack((u, w))
 
 
-def _table_fit(cv2, least_squares, image, nominal):
+def _table_fit(cv2, least_squares, image, nominal, *, adaptive=False):
     reference = _reference(nominal.name)
     if reference is None or image.shape[:2] != (360, 640):
         return None
@@ -84,7 +88,29 @@ def _table_fit(cv2, least_squares, image, nominal):
         return None
     dx = src[:, None, 0] - uv[None, :, 0]
     dy = src[:, None, 1] - uv[None, :, 1]
-    nearby = (dx * dx + dy * dy < 38 ** 2).astype(np.uint8)
+    distances = dx * dx + dy * dy
+    narrow = _table_matches(cv2, points, src, descriptors, uv, features, distances, 38)
+    bounded = (_fit_matches(least_squares, nominal, *narrow) if narrow is not None else None)
+    if bounded is not None and bounded[1] <= 1.:
+        return bounded[0]
+    if not adaptive:
+        return None
+
+    # Expand the match window as well as the solve bounds: the nominal
+    # correspondence radius may itself exclude the correct wide pose.
+    expanded = _table_matches(cv2, points, src, descriptors, uv, features, distances, 80)
+    for matches in (expanded, narrow):
+        if matches is None:
+            continue
+        start = bounded[0].offsets if matches is narrow and bounded is not None else np.zeros(6)
+        wide, score = _fit_matches(least_squares, nominal, *matches, start=start, reach=WIDE_REACH)
+        if score <= 1. and (matches is not narrow or bounded is None or score < bounded[1]):
+            return wide
+    return None
+
+
+def _table_matches(cv2, points, src, descriptors, uv, features, distances, radius):
+    nearby = (distances < radius ** 2).astype(np.uint8)
     nearest = cv2.BFMatcher().knnMatch(descriptors, features, 2, mask=nearby)
     unique = {}
     for pair in nearest:
@@ -107,22 +133,34 @@ def _table_fit(cv2, least_squares, image, nominal):
         return None
     if len(ids) > 240:
         ids = ids[np.linspace(0, len(ids) - 1, 240, dtype=int)]
-    xyz = points[np.asarray(query)[ids]]
-    uv = targets[ids]
+    xyz, uv = points[np.asarray(query)[ids]], targets[ids]
     if np.any(np.ptp(xyz[:, :2], axis=0) < 0.12):
         return None
+    return xyz, uv
 
+
+def _fit_matches(least_squares, nominal, xyz, uv, *, start=None, reach=None):
     def residual(x):
         return np.r_[(_project(_camera(nominal, x), xyz) - uv).ravel(), 0.18 * x]
 
-    fit = least_squares(residual, np.zeros(6), bounds=(-1, 1), loss="soft_l1", ftol=1e-3)
+    if reach is None:
+        fit = least_squares(residual, np.zeros(6), bounds=(-1, 1), loss="soft_l1", ftol=1e-3)
+    else:
+        # Screen wide starts on sparse matches, then refine the best start
+        # using all inliers and the same robust reprojection objective.
+        ids = np.arange(0, len(xyz), 4)
+        starts = np.vstack((start, np.zeros(6), start + np.eye(6) * reach * 0.5,
+                            start - np.eye(6) * reach * 0.5)).clip(-reach, reach)
+        distances = [np.median(np.linalg.norm(_project(_camera(nominal, x), xyz[ids]) - uv[ids], axis=1))
+                     for x in starts]
+        fit = least_squares(residual, starts[np.argmin(distances)], bounds=(-reach, reach),
+                            loss="soft_l1", ftol=1e-3)
     pixel_error = np.linalg.norm(residual(fit.x)[:-6].reshape(-1, 2), axis=1)
-    if np.median(pixel_error) > 1.0 or np.percentile(pixel_error, 90) > 2.0:
-        return None
-    return TableFit(xyz, uv, fit.x)
+    score = max(np.median(pixel_error), np.percentile(pixel_error, 90) / 2.)
+    return TableFit(xyz, uv, fit.x, wide=reach is not None), score
 
 
-def anchor_side_cameras(images, nominal):
+def anchor_side_cameras(images, nominal, *, adaptive=False):
     if any(side not in nominal for side in SIDES):
         return None
     try:
@@ -130,27 +168,51 @@ def anchor_side_cameras(images, nominal):
         from scipy.optimize import least_squares
     except ImportError:
         return None
-    try:
-        fits = {side: _table_fit(cv2, least_squares, images[side], nominal[side]) for side in SIDES}
-    except cv2.error:
+    fits = {}
+    for side in SIDES:
+        try:
+            if adaptive:
+                try:
+                    fit = _table_fit(cv2, least_squares, images[side], nominal[side], adaptive=True)
+                except Exception as exc:
+                    LOG.warning("RC_ADAPTIVE_CALIB failed for %s; using bounded fit: %s", side, exc)
+                    fit = _table_fit(cv2, least_squares, images[side], nominal[side])
+            else:
+                fit = _table_fit(cv2, least_squares, images[side], nominal[side])
+        except cv2.error:
+            fit = None
+        if fit is not None:
+            fits[side] = fit
+        elif not adaptive:
+            return None
+    if not fits:
         return None
-    if any(fit is None for fit in fits.values()):
-        return None
-    cameras = {side: _camera(nominal[side], fits[side].offsets) for side in SIDES}
+    cameras = {side: _camera(nominal[side], fit.offsets) for side, fit in fits.items()}
     return cameras, fits
 
 
-def cached_side_anchors(images, nominal, cache):
+def cached_side_anchors(images, nominal, cache, *, adaptive=False):
+    def compute():
+        return anchor_side_cameras(images, nominal, adaptive=True) if adaptive else anchor_side_cameras(images, nominal)
+
     if cache is None:
-        return anchor_side_cameras(images, nominal)
+        return compute()
     if any(images.get(side) is None or side not in nominal for side in SIDES):
         return None
     key = tuple(images[side].shape[:2] for side in SIDES)
     if key not in cache:
-        fit = anchor_side_cameras(images, nominal)
+        fit = compute()
         if fit is not None:
             cache[key] = fit
     return cache.get(key)
+
+
+def anchor_info(camera, fit):
+    offsets = fit.offsets * LIMITS
+    errors = np.linalg.norm(_project(camera, fit.points) - fit.pixels, axis=1)
+    return {"dpos": offsets[:3].tolist(), "drot_deg": np.rad2deg(offsets[3:]).tolist(),
+            "method": "wide_table_anchor" if fit.wide else "table_anchor", "table_inliers": len(fit.points),
+            "reprojection_p50_px": float(np.median(errors))}
 
 
 def _pedestal_edges(camera):

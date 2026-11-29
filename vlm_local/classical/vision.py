@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 import os
 import re
@@ -611,13 +612,7 @@ def _eval_fixture_poses_in_view(
     return sc.sum(axis=-1) / cnt
 
 
-def _fit_fixture_pose(
-    views: list[tuple[Camera, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]],
-) -> tuple[np.ndarray, float]:
-    """Fit fixture (fx, fy, fyaw) across one or more views.
-
-    Each view tuple is (cam, soft_fix, grad_fine, grad_coarse, robot_mask).
-    """
+def _search_fixture_pose(views, *, wide=False):
     nom = np.array([FIXTURE_ORIGIN[0], FIXTURE_ORIGIN[1], 0.0])
     coarse_samples = []
     # v13 port: upstream centered its yaw search on 0, so scoring the coarse grid against silhouette
@@ -631,9 +626,10 @@ def _fit_fixture_pose(
         pl, il = _fixture_silhouette_samples(cam_loc, n_per_edge=8)
         coarse_samples.append((pl, il))
 
-    xs = np.linspace(FIXTURE_ORIGIN[0] - 0.055, FIXTURE_ORIGIN[0] + 0.055, 11)
-    ys = np.linspace(FIXTURE_ORIGIN[1] - 0.055, FIXTURE_ORIGIN[1] + 0.055, 11)
-    yaws = V13.FIXTURE_NOMINAL_YAW + np.radians(np.linspace(-20.0, 20.0, 11))  # v13 port: nominal yaw -90 deg
+    xy, yaw = (0.060, 35.0) if wide else (0.055, 20.0)
+    xs = np.linspace(FIXTURE_ORIGIN[0] - xy, FIXTURE_ORIGIN[0] + xy, 13 if wide else 11)
+    ys = np.linspace(FIXTURE_ORIGIN[1] - xy, FIXTURE_ORIGIN[1] + xy, 13 if wide else 11)
+    yaws = V13.FIXTURE_NOMINAL_YAW + np.radians(np.linspace(-yaw, yaw, 15 if wide else 11))
     gx, gy, gyaw = np.meshgrid(xs, ys, yaws, indexing="ij")
     grid = np.stack([gx.ravel(), gy.ravel(), gyaw.ravel()], axis=-1)
 
@@ -674,6 +670,10 @@ def _fit_fixture_pose(
                             if dx != 0.0 or dy != 0.0 or dyaw != 0.0:
                                 cands.append([pose[0] + dx, pose[1] + dy, pose[2] + dyaw])
                 cands_a = np.array(cands, dtype=float)
+                if wide:
+                    center = np.r_[FIXTURE_ORIGIN[:2], V13.FIXTURE_NOMINAL_YAW]
+                    cands_a = cands_a[np.all(np.abs(cands_a - center) <=
+                                            np.array([xy, xy, math.radians(yaw)]) + 1e-12, axis=1)]
                 scs = score_batch(cands_a)
                 k = int(np.argmax(scs))
                 if scs[k] > sc + 1e-6:
@@ -683,8 +683,25 @@ def _fit_fixture_pose(
         if sc > best_sc:
             best_sc, best_pose = sc, pose
 
-    conf = float(np.clip((best_sc - 0.8) / 1.8, 0.0, 1.0))
-    return best_pose, conf
+    return best_pose, best_sc
+
+
+def _fit_fixture_pose(
+    views: list[tuple[Camera, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]],
+    *,
+    adaptive: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Fit fixture (fx, fy, fyaw) to (cam, soft_fix, grad_fine, grad_coarse, robot_mask) views."""
+    pose, score = _search_fixture_pose(views)
+    if adaptive and score < 2.5:
+        try:
+            candidate, candidate_score = _search_fixture_pose(views, wide=True)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("RC_ADAPTIVE_CALIB failed; using bounded fixture fit: %s", exc)
+        else:
+            if candidate_score > score:
+                pose, score = candidate, candidate_score
+    return pose, float(np.clip((score - 0.8) / 1.8, 0.0, 1.0))
 
 
 def stereo_fix_enabled() -> bool:
@@ -2639,11 +2656,14 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         wrist_cam = _wrist_camera_from_proprio(proprio, W, H)
 
     stereo_images = {"left": img_left, "right": img_right}
+    adaptive = stereo_fix_enabled() and os.environ.get("RC_ADAPTIVE_CALIB", "1") == "1"
     anchors = None
     if stereo_fix_enabled() and len(nom_cams) == 2:
-        from .stereo_calibration import cached_side_anchors, refine_stereo_bundle
+        from .stereo_calibration import anchor_info, cached_side_anchors, refine_stereo_bundle
 
-        anchors = cached_side_anchors(stereo_images, nom_cams, stereo_anchor_cache)
+        anchors = cached_side_anchors(stereo_images, nom_cams, stereo_anchor_cache, adaptive=adaptive)
+    full_bounded_bundle = anchors is not None and len(anchors[1]) == 2 and not any(
+        fit.wide for fit in anchors[1].values())
 
     # 2. Fixture pose estimation
     goal_cam: Camera | None = None
@@ -2652,17 +2672,14 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         Hg, Wg = img_goal.shape[:2]
         goal_cam = Camera("goal", np.array(GOAL_CAMERA_POS, float), _look_mat(GOAL_CAMERA_POS, GOAL_CAMERA_TARGET), GOAL_CAMERA_FOVY, Wg, Hg)
         g_sf, _, g_gf, g_gc = _edge_maps(img_goal)
-        fixture_xyyaw, fix_conf = _fit_fixture_pose([(goal_cam, g_sf, g_gf, g_gc, None)])
+        fixture_xyyaw, fix_conf = _fit_fixture_pose([(goal_cam, g_sf, g_gf, g_gc, None)], adaptive=adaptive)
     else:
         # Fallback without goal: calibrate side cameras on fixed table borders first, then fit fixture multi-view
-        if anchors is not None:
-            pre_cams = anchors[0]
-        else:
-            pre_cams: dict[str, Camera] = {}
-            for name, img in stereo_images.items():
-                if img is not None:
-                    c_pre, _ = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], None)
-                    pre_cams[name] = c_pre
+        pre_cams = dict(anchors[0]) if anchors is not None else {}
+        for name, img in stereo_images.items():
+            if img is not None and name not in pre_cams:
+                c_pre, _ = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], None)
+                pre_cams[name] = c_pre
         fit_views = []
         for name in ("left", "right"):
             if name in pre_cams:
@@ -2673,19 +2690,19 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
             sf, _, gf, gc = maps_by_view["overhead"]
             fit_views.append((overhead_cam, sf, gf, gc, rob_masks_nom["overhead"]))
         if fit_views:
-            fixture_xyyaw, fix_conf = _fit_fixture_pose(fit_views)
+            fixture_xyyaw, fix_conf = _fit_fixture_pose(fit_views, adaptive=adaptive)
         else:
             fixture_xyyaw = np.array([FIXTURE_ORIGIN[0], FIXTURE_ORIGIN[1], V13.FIXTURE_NOMINAL_YAW])  # v13 port
             fix_conf = 0.0
 
     # 3. Calibrate side cameras using fixed table borders + fitted 3D fixture silhouette
-    if anchors is not None:
+    if full_bounded_bundle:
         cams, fixture_xyyaw, cam_cal_info = refine_stereo_bundle(stereo_images, nom_cams, anchors, fixture_xyyaw)
     else:
-        cams: dict[str, Camera] = {}
-        cam_cal_info: dict[str, Any] = {}
+        cams = dict(anchors[0]) if anchors is not None else {}
+        cam_cal_info = {side: anchor_info(cam, anchors[1][side]) for side, cam in cams.items()}
         for name, img in stereo_images.items():
-            if img is not None:
+            if img is not None and name not in cams:
                 cam_cal, info = _calibrate_side_camera(img, name, maps_by_view[name], rob_masks_nom[name], fixture_xyyaw)
                 cams[name] = cam_cal
                 cam_cal_info[name] = info

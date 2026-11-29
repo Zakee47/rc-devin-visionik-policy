@@ -24,6 +24,7 @@ from .classical.kinematics import (
     SAFE_STEP_LIMIT,
     SAFETY_BOX_MARGIN_M,
     UNLEAN_APPROACH_J3_MIN,
+    forward_kinematics,
     govern_tool0_speed,
     safety_plane_margins,
 )
@@ -41,9 +42,15 @@ _JOINT_COMMAND_LO = np.array([V13.HOME_Q[0] - math.radians(89.5), math.radians(-
 _JOINT_COMMAND_HI = np.array([V13.HOME_Q[0] + math.radians(89.5), math.radians(-30.5)])
 _UNLEAN_JOINT_COMMAND_LO = np.array([_JOINT_COMMAND_LO[0], UNLEAN_APPROACH_J3_MIN])
 # Public pack servoj: 5 ms substeps, 100 ms lookahead, and kv/kp velocity feed-forward.
-_SERVO_RETAIN = 1.0 - 0.005 / 0.1
-_SERVO_RETAIN_AT_END = _SERVO_RETAIN ** round(CONTROL_PERIOD_S / 0.005)
-_SERVO_FEEDFORWARD = np.array([237 / 2000, 105 / 2000]) / CONTROL_PERIOD_S
+_SERVO_DT = 0.005
+_SERVO_LOOKAHEAD = 0.10
+_SERVO_RETAIN = 1.0 - _SERVO_DT / _SERVO_LOOKAHEAD
+_SERVO_SUBSTEPS = np.arange(1, round(CONTROL_PERIOD_S / _SERVO_DT) + 1)[:, None]
+_SERVO_WEIGHTS = _SERVO_RETAIN ** _SERVO_SUBSTEPS
+_SERVO_RETAIN_AT_END = float(_SERVO_WEIGHTS[-1, 0])
+_SERVO_FEEDFORWARD = np.array([237 / 2000, 232 / 2000, 105 / 2000, 13 / 500, 11 / 500, 10 / 500]) / CONTROL_PERIOD_S
+_SUBSTEP_SPEED_LIMIT = 0.55  # m/s, below the pack's measured tool0 stop at 0.60
+_BLOCKED_TRACKING_LAG_RAD = 0.065
 LOG = logging.getLogger(__name__)
 
 
@@ -106,7 +113,7 @@ def joint_limit_guarded_delta(
     def safe(fraction: float) -> bool:
         dq = fraction * delta[_GUARDED_JOINTS]
         end = start + dq
-        feedforward = _SERVO_FEEDFORWARD * dq
+        feedforward = _SERVO_FEEDFORWARD[_GUARDED_JOINTS] * dq
         # The lookahead is monotone within one control interval; check both endpoints.
         first = end + _SERVO_RETAIN * (servo - end) + feedforward
         last = end + _SERVO_RETAIN_AT_END * (servo - end) + feedforward
@@ -124,6 +131,69 @@ def joint_limit_guarded_delta(
         else:
             hi = mid
     return lo * delta
+
+
+def _tool_jacobians(q_measured):
+    fk = forward_kinematics(q_measured)
+    offsets = np.stack((fk.tool0_pos, fk.ee_pos))[:, None] - fk.joint_pos_world
+    return np.cross(fk.joint_axes_world, offsets).transpose(0, 2, 1)
+
+
+def tracking_lag_guarded_delta(q_measured, target, delta, jac):
+    lag = target + delta - q_measured
+    release_speed = float(np.max(np.linalg.norm(jac @ lag, axis=1))) / CONTROL_PERIOD_S
+    if release_speed <= _SUBSTEP_SPEED_LIMIT:
+        return delta
+    unwind = (_SUBSTEP_SPEED_LIMIT / release_speed - 1) * lag
+    command = delta + unwind
+    if np.max(np.abs(command)) <= SAFE_STEP_LIMIT:
+        return command
+    lower, upper = -SAFE_STEP_LIMIT - delta, SAFE_STEP_LIMIT - delta
+    return delta + np.clip(unwind, lower, upper)
+
+
+def substep_speed_guarded_delta(q_measured, qvel, target, servo_start, delta, *, jac=None):
+    """Screen commanded flange/TCP motion and lag that can drive a blocked arm on release."""
+    if jac is None:
+        jac = _tool_jacobians(q_measured)
+    leverage = np.sqrt(np.sum(jac ** 2, axis=1))
+    velocity = np.zeros(NUM_JOINTS) if qvel is None else np.asarray(qvel)
+    projected_q = q_measured + _SERVO_DT * _SERVO_SUBSTEPS * velocity
+    actuator_base = target + _SERVO_WEIGHTS * (servo_start - target)
+    actuator_factor = 1.0 - _SERVO_WEIGHTS + _SERVO_FEEDFORWARD
+    speed_factor = _SERVO_WEIGHTS / (_SERVO_RETAIN * _SERVO_LOOKAHEAD)
+    advance = actuator_base - projected_q
+    next_velocity = (target - servo_start) * speed_factor
+    blocked = np.max(np.abs(target - q_measured)) >= _BLOCKED_TRACKING_LAG_RAD
+
+    def peak(dq):
+        command = (next_velocity + speed_factor * dq) @ jac.transpose(0, 2, 1)
+        speed = float(np.sqrt(np.max(np.sum(command ** 2, axis=-1))))
+        if blocked:
+            # Blocked joints need not release together or cancel one another.
+            tracking = (np.abs(advance + actuator_factor * dq) @ leverage.T) / _SERVO_LOOKAHEAD
+            speed = max(speed, float(np.max(tracking)))
+        return speed
+
+    full = peak(delta)
+    if full <= _SUBSTEP_SPEED_LIMIT:
+        return delta
+    start = np.zeros_like(delta)
+    if peak(start) > _SUBSTEP_SPEED_LIMIT:
+        # Holding an accumulated lead still commands the arm into the contact.
+        # Move the driver target back toward measured position instead.
+        start = np.clip(q_measured - target, -SAFE_STEP_LIMIT, SAFE_STEP_LIMIT)
+        if peak(start) > _SUBSTEP_SPEED_LIMIT:
+            choices = (np.zeros_like(delta), start, delta)
+            return min(choices, key=peak)
+    lo, hi = 0.0, 1.0
+    for _ in range(12):
+        mid = (lo + hi) / 2
+        if peak(start + mid * (delta - start)) <= _SUBSTEP_SPEED_LIMIT:
+            lo = mid
+        else:
+            hi = mid
+    return start + lo * (delta - start)
 
 
 class VLMPolicy:
@@ -147,6 +217,7 @@ class VLMPolicy:
         self.vision_errors = 0
         self.plan_info: dict[str, Any] = {}
         self.planner_calls: list[dict] = []
+        self.substep_speed_guard_activations = 0
 
     def load(self) -> None:
         self._ep, self._ctrl, self._last = None, None, None
@@ -174,7 +245,7 @@ class VLMPolicy:
     @staticmethod
     def _action(
         dq, grip, q_ref=None, max_speed=TRANSIT_SPEED_LIMIT_M_S, *, qvel=None, q_target=None,
-        joint_servo=None, phase="transit",
+        joint_servo=None, phase="transit", speed_guard_count=None, with_optimization=None,
     ) -> dict[str, Any]:
         delta = np.array(
             [
@@ -198,7 +269,21 @@ class VLMPolicy:
                 np.asarray(q_ref, dtype=np.float64), delta, max_speed=max_speed, qvel=qvel
             )
         if q_target is not None:
-            delta = joint_limit_guarded_delta(q_target, delta, joint_servo, phase=phase)
+            if q_ref is not None and os.environ.get("RC_SUBSTEP_SPEED_GUARD", "1") == "1":
+                servo = q_target if joint_servo is None else joint_servo
+                def guard():
+                    jac = _tool_jacobians(q_ref)
+                    screened = substep_speed_guarded_delta(q_ref, qvel, q_target, servo, delta, jac=jac)
+                    return tracking_lag_guarded_delta(q_ref, q_target, screened, jac)
+
+                limited = (guard() if with_optimization is None else
+                           with_optimization("RC_SUBSTEP_SPEED_GUARD", guard, delta))
+                if speed_guard_count is not None and limited is not delta:
+                    speed_guard_count()
+                if limited is not delta:
+                    delta = workspace_guarded_delta(q_target, limited)
+            servo_joints = joint_servo[_GUARDED_JOINTS] if joint_servo is not None else None
+            delta = joint_limit_guarded_delta(q_target, delta, servo_joints, phase=phase)
         vals = [float(value) for value in delta]
         g = float(grip) if math.isfinite(float(grip)) else 0.8
         return {"type": "joint_delta", "values": vals, "gripper": max(0.0, min(1.0, g))}
@@ -239,18 +324,22 @@ class VLMPolicy:
         if qvel.size != NUM_JOINTS or not np.all(np.isfinite(qvel)):
             qvel = None
         if self._joint_servo is None:
-            self._joint_servo = q_ref[_GUARDED_JOINTS].copy()
+            self._joint_servo = q_ref.copy()
         dq, grip = self._ctrl.step(obs, scene)
         phase = self._ctrl.motion_phase
         dq = tracking_limited_delta(q_ref, dq, q_measured, phase)
         max_speed = speed_limit_for_phase(phase)
         action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref,
-                              joint_servo=self._joint_servo, phase=phase)
+                              joint_servo=self._joint_servo, phase=phase, speed_guard_count=self._speed_guard_scaled,
+                              with_optimization=getattr(self._ctrl, "_with_optimization", None))
         self._ctrl.q_target = q_ref + np.asarray(action["values"], dtype=np.float64)
-        joint_target = self._ctrl.q_target[_GUARDED_JOINTS]
+        joint_target = self._ctrl.q_target
         self._joint_servo = joint_target + _SERVO_RETAIN_AT_END * (self._joint_servo - joint_target)
         self._last = ((ep, step), action)
         return action
+
+    def _speed_guard_scaled(self) -> None:
+        self.substep_speed_guard_activations += 1
 
     def _estimate(self, obs):
         self.vision_calls += 1
