@@ -21,6 +21,8 @@ from .classical.kinematics import active_embodiment, down_mat, fk_pose, nearest_
 from .classical.planner import EpisodeController, StepCommand
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
+from .classical.vision import _decode_image, _wrist_camera_from_proprio
+from .classical.washer_seat import MAX_SEAT_CORRECTION_M, wrist_circle_center
 from .plan import PlannedGoal, WasherBoltGoal, WasherBoltOp
 from .skills_v2 import PlacementV2Mixin
 
@@ -204,6 +206,25 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 break
             yield self._emit_hold(grip, want_vision=False)
 
+    def _align_washer_seat(self, goal: WasherBoltGoal, xy: np.ndarray, tip_z: float,
+                           close: float) -> Iterator[StepCommand]:
+        yield self._emit_hold(close, want_vision=True)
+        image = _decode_image((self.obs.get("images") or {}).get("wrist"))
+        if image is None:
+            return xy
+        camera = _wrist_camera_from_proprio(self.obs.get("proprio"), image.shape[1], image.shape[0])
+        if camera is None:
+            return xy
+        radius = .44 * FASTENER_GEOM[goal.ref_model]["diameter"]
+        tip = wrist_circle_center(image, camera, np.array([*xy, tip_z]), radius)
+        if tip is None:
+            return xy
+        delta = tip - xy
+        if not .0015 < np.linalg.norm(delta) <= MAX_SEAT_CORRECTION_M:
+            return xy
+        self._log("washer_seat_aligned", offset_mm=(delta * 1000).round(2).tolist())
+        return tip
+
     # ------------------------------------------------------------------ generic pick -> carry -> drop skill
     def _execute_place_goal(self, goal) -> Iterator[StepCommand]:
         gripper = active_embodiment.get().gripper
@@ -300,6 +321,11 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 drop_z = surf + 0.032 + gripper.pad_tip_bolt_m30
             else:
                 drop_z = surf + 0.018 + gripper.pad_tip_bolt_m30
+            if thread_over_bolt and os.environ.get("RC_WASHER_SEAT_ALIGN", "1") == "1" and lift_z - drop_z > .055:
+                look_z = drop_z + .055
+                yield from self._move_cartesian(np.array([*dxy, look_z]), rot, close,
+                                                pos_speed=.018, max_step=.040, settle=2)
+                dxy = yield from self._align_washer_seat(goal, dxy, surf, close)
             yield from self._move_cartesian(np.array([dxy[0], dxy[1], drop_z]), rot, close, pos_speed=0.018, max_step=0.040, settle=2)
             if thread_over_bolt:
                 yield from self._settle_washer_pose(close)

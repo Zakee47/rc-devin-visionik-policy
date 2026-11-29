@@ -1330,24 +1330,13 @@ class EpisodeController:
             yield from self._move_cartesian(np.r_[tray_xyz[:2], carry_height], orientation, 0., pos_speed=.021)
         else:
             carry_height = lift_z
-        best = None
-        for offset in (math.pi, math.pi / 2, -math.pi / 2, 0.):
-            yaw = fixture_yaw + offset
-            release, rot = _stand_tray_pose(part, geom, grasp_pos, grasp_rot, tray_xyz[:2],
-                                            (math.cos(yaw), math.sin(yaw)))
-            above = np.r_[release[:2], carry_height]
-            high = self.ik.solve(above, rot, self.q_target)
-            if not (high.converged and high.clearance_pen == 0.):
-                continue
-            for gap in (0., .025, .05):
-                point = release + (0., 0., gap)
-                low = self.ik.solve(point, rot, high.q)
-                if low.converged and low.clearance_pen == 0. and np.max(np.abs(low.q - high.q)) < 1.5:
-                    if best is None or gap < best[0]:
-                        best = gap, point, rot, high
-                    break
-            if best is not None and best[0] == 0.:
-                break
+        offsets = (math.pi, math.pi / 2, -math.pi / 2, 0.)
+        best = self._find_stand_tray_release(part, geom, grasp_pos, grasp_rot, tray_xyz, carry_height,
+                                             fixture_yaw, offsets)
+        if best is None and meta["mode"] != "standing":
+            diagonals = tuple((2 * k + 1) * math.pi / 4 for k in range(4))
+            best = self._find_stand_tray_release(part, geom, grasp_pos, grasp_rot, tray_xyz, carry_height,
+                                                 fixture_yaw, diagonals)
         if best is None:
             return False
         _, release, rot, high = best
@@ -1370,6 +1359,27 @@ class EpisodeController:
         self.motion_phase = "transit"
         yield from self._move_cartesian(np.r_[retract[:2], lift_z], current_r, .72, pos_speed=.018, settle=2)
         return True
+
+    def _find_stand_tray_release(self, part, geom, grasp_pos, grasp_rot, tray_xyz, carry_height, fixture_yaw, offsets):
+        best = None
+        for offset in offsets:
+            yaw = fixture_yaw + offset
+            release, rot = _stand_tray_pose(part, geom, grasp_pos, grasp_rot, tray_xyz[:2],
+                                            (math.cos(yaw), math.sin(yaw)))
+            above = np.r_[release[:2], carry_height]
+            high = self.ik.solve(above, rot, self.q_target)
+            if not (high.converged and high.clearance_pen == 0.):
+                continue
+            for gap in (0., .025, .05):
+                point = release + (0., 0., gap)
+                low = self.ik.solve(point, rot, high.q)
+                if low.converged and low.clearance_pen == 0. and np.max(np.abs(low.q - high.q)) < 1.5:
+                    if best is None or gap < best[0]:
+                        best = gap, point, rot, high
+                    break
+            if best is not None and best[0] == 0.:
+                break
+        return best
 
     # ------------------------------------------------------------------ Skill 2: M16 bolt -> bore_m16
 

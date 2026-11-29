@@ -35,6 +35,7 @@ from .classical.planner import _with_optimization
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, plan_washer_bolt, validate_and_ground, washer_bolt_relation
+from .size_ground import resolve_bolt_size
 from .washer_size import resolve_washer_size, retain_washer_tracks, washer_size_enabled
 
 TRACKING_ERROR_LIMIT_RAD = 0.03
@@ -415,12 +416,12 @@ class VLMPolicy:
             recognized = False
             plan = plan_washer_bolt(ctx)
             if plan is None and self.rule_first:
-                rule_plan = resolve_washer_size(self.fallback.plan(ctx), ctx)
+                rule_plan = resolve_bolt_size(resolve_washer_size(self.fallback.plan(ctx), ctx), ctx)
                 recognized = self.fallback.recognizes(ctx.obs)
                 if recognized and self.fallback.is_grounded(rule_plan, ctx):
                     plan = rule_plan
             if plan is None:
-                plan = resolve_washer_size(self.planner.plan(ctx), ctx)
+                plan = resolve_bolt_size(resolve_washer_size(self.planner.plan(ctx), ctx), ctx)
             self.planner_calls = list(plan.calls)
             if getattr(plan, "legacy_goals", None) is not None:
                 goals = list(plan.legacy_goals)
@@ -440,7 +441,9 @@ class VLMPolicy:
         used_fallback = False
         if (not goals and (plan is None or plan.source != "washer-bolt") and self.use_fallback
                 and not isinstance(self.planner, HardcodedPlanner)):
-            fb = rule_plan if rule_plan is not None else resolve_washer_size(self.fallback.plan(ctx), ctx)
+            fb = rule_plan if rule_plan is not None else resolve_bolt_size(
+                resolve_washer_size(self.fallback.plan(ctx), ctx), ctx
+            )
             goals, used_fallback = list(fb.legacy_goals), True  # type: ignore[attr-defined]
         self.plan_info = {
             "planner": plan.source if plan is not None else getattr(self.planner, "name", "?"),
