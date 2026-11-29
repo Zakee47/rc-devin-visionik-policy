@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import replace
 from itertools import chain
@@ -99,6 +100,46 @@ def _fast_path_enabled() -> bool:
 
 def _precise_place_enabled() -> bool:
     return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
+
+
+def _stand_tray_requested(instruction: str) -> bool:
+    if os.environ.get("RC_STAND_TRAY", "1") != "1":
+        return False
+    instruction = instruction.lower()
+    if (not re.search(r"\bbolt\b", instruction) or not re.search(r"\btray\b", instruction)
+            or re.search(r"\b(?:washers?|nuts?)\b", instruction)):
+        return False
+    instruction = re.sub(
+        r"\b(?:standing|upright|vertical|head[- ]down)\s+(?:(?:larger|smaller|largest|smallest)\s+)?(?=bolt\b)",
+        "", instruction,
+    )
+    return bool(re.search(
+        r"\b(?:stand|upright|vertical(?:ly)?|head[- ]down|on its head|"
+        r"so (?:that )?it stands|standing up|is standing)\b",
+        instruction,
+    ))
+
+
+def _held_tray_bolt(part, geom, grasp_pos, grasp_rot):
+    if part.pose_hint == "standing":
+        head = np.r_[part.position[:2], 0.]
+        axis = np.array([0., 0., -1.])
+    else:
+        head = part.position + part.axis * (geom["head_local_x"] + .5 * geom["head_height"])
+        axis = part.axis
+    return grasp_rot.T @ (head - grasp_pos), grasp_rot.T @ axis
+
+
+def _stand_tray_pose(part, geom, grasp_pos, grasp_rot, tray_xy, approach_xy):
+    head_down = np.array([0., 0., -1.])
+    held_head, held_axis = _held_tray_bolt(part, geom, grasp_pos, grasp_rot)
+    if part.pose_hint == "standing":
+        rot = grasp_rot
+    else:
+        held_basis = site_rot_from_zx(np.array([0., 0., 1.]), held_axis)
+        rot = site_rot_from_zx(np.r_[approach_xy, 0.], head_down) @ held_basis.T
+    release = np.r_[tray_xy, TRAY_FLOOR_Z + .001] - rot @ held_head
+    return release, rot
 
 
 def _standing_bolt_for_tip(part: PartEstimate, model: str) -> bool:
@@ -1127,7 +1168,10 @@ class EpisodeController:
             bolt_yaw = math.atan2(float(ax_xy[1]), float(ax_xy[0]))
         else:
             bolt_yaw = part.yaw
-        grasp_yaw = nearest_pi_yaw(bolt_yaw, ref_yaw)
+        grasp_yaw = (
+            bolt_yaw if part.axis_directed and _stand_tray_requested(str(self.obs.get("instruction") or ""))
+            else nearest_pi_yaw(bolt_yaw, ref_yaw)
+        )
         # If axis is explicitly directed (tip->head), shift +3 mm toward head on shank; else stay at center
         p_shank = pos.copy()
         if part.axis_directed:
@@ -1144,6 +1188,7 @@ class EpisodeController:
 
     def _execute_tray_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
         gripper = active_embodiment.get().gripper
+        stand = goal.part_kind == "bolt" and _stand_tray_requested(str(self.obs.get("instruction") or ""))
         max_attempts = 4
         legacy_min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
@@ -1182,6 +1227,9 @@ class EpisodeController:
             grasp = meta.get("washer_grasp")
             close = grasp.close if grasp is not None else 0.
             min_grip = grasp.min_hold if grasp is not None else legacy_min_grip
+            model = meta["part"].raw_kind if stand else ""
+            if stand and model in FASTENER_GEOM:
+                min_grip = self._min_grip_for_part(model)
 
             # 3. Close gripper
             close_steps = 16 if goal.part_kind == "washer" else 14
@@ -1209,6 +1257,9 @@ class EpisodeController:
             self.motion_phase = "transit"
             seats, fyaw, _ = self._get_filtered_fixture()
             tray_xyz = seats["tray"]
+            if stand and model in FASTENER_GEOM:
+                if (yield from self._place_standing_tray_bolt(meta, FASTENER_GEOM[model], tray_xyz, lift_z, fyaw)):
+                    return
             cur_yaw = self._cur_ee_yaw()
             if goal.part_kind == "bolt" and mode == "lying":
                 # Since gripper +x was aligned with bolt axis at grasp, aligning +x with tray long axis
@@ -1269,6 +1320,56 @@ class EpisodeController:
                 # Part didn't land inside tray -> retry
                 continue
             return
+
+    def _place_standing_tray_bolt(self, meta, geom, tray_xyz, lift_z, fixture_yaw):
+        part, grasp_pos, grasp_rot = (meta[k] for k in ("part", "grasp_ee_pos", "grasp_rot"))
+        if meta["mode"] != "standing":
+            point, orientation = fk_pose(self.q_target)
+            carry_height = max(lift_z, .36)
+            yield from self._move_cartesian(np.r_[point[:2], carry_height], orientation, 0., pos_speed=.02)
+            yield from self._move_cartesian(np.r_[tray_xyz[:2], carry_height], orientation, 0., pos_speed=.021)
+        else:
+            carry_height = lift_z
+        best = None
+        for offset in (math.pi, math.pi / 2, -math.pi / 2, 0.):
+            yaw = fixture_yaw + offset
+            release, rot = _stand_tray_pose(part, geom, grasp_pos, grasp_rot, tray_xyz[:2],
+                                            (math.cos(yaw), math.sin(yaw)))
+            above = np.r_[release[:2], carry_height]
+            high = self.ik.solve(above, rot, self.q_target)
+            if not (high.converged and high.clearance_pen == 0.):
+                continue
+            for gap in (0., .025, .05):
+                point = release + (0., 0., gap)
+                low = self.ik.solve(point, rot, high.q)
+                if low.converged and low.clearance_pen == 0. and np.max(np.abs(low.q - high.q)) < 1.5:
+                    if best is None or gap < best[0]:
+                        best = gap, point, rot, high
+                    break
+            if best is not None and best[0] == 0.:
+                break
+        if best is None:
+            return False
+        _, release, rot, high = best
+        above, _ = fk_pose(high.q)
+        yield from self._move_cartesian(above, rot, 0., rot_speed=.07, max_step=.035, settle=3)
+        self.motion_phase = "contact"
+        yield from self._move_cartesian(release, rot, 0., pos_speed=.008, max_step=.025, settle=4)
+        held_head, held_axis = _held_tray_bolt(part, geom, grasp_pos, grasp_rot)
+        current_p, current_r = self.proprio["ee_pos"], self.proprio["ee_rot"]
+        head = current_p + current_r @ held_head
+        axis = current_r @ held_axis
+        if (np.linalg.norm(head[:2] - tray_xyz[:2]) > .045 or axis[2] > -math.cos(.20)
+                or not TRAY_FLOOR_Z - .005 <= head[2] <= TRAY_FLOOR_Z + .12):
+            self.motion_phase = "transit"
+            yield from self._move_cartesian(np.r_[current_p[:2], carry_height], current_r, 0., pos_speed=.012)
+            return False
+        yield from self._grip_hold(.72, steps=12, early_stop=True, want_vision=False)
+        retract = current_p - .045 * current_r[:, 2]
+        yield from self._move_cartesian(retract, current_r, .72, pos_speed=.009, settle=2)
+        self.motion_phase = "transit"
+        yield from self._move_cartesian(np.r_[retract[:2], lift_z], current_r, .72, pos_speed=.018, settle=2)
+        return True
 
     # ------------------------------------------------------------------ Skill 2: M16 bolt -> bore_m16
 
