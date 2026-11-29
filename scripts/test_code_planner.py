@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from scripts.compare_hidden_resolver import associate, typed_choice
 from scripts.eval_code_planner import FAMILIES, SCENES, scene
 from scripts.eval_local_code_planner import sha256_file
 from vlm_local.code_planner import Goal, Part, ProgramError, compile_program, size_rule, with_fallback
@@ -123,6 +124,25 @@ class CodePlannerTest(unittest.TestCase):
             weights = Path(directory) / "weights"
             weights.write_bytes(data)
             self.assertEqual(sha256_file(weights), hashlib.sha256(data).hexdigest())
+
+    def test_hidden_replay_requires_a_comparison_but_allows_one_size_view(self):
+        intent = json.dumps({"kind": "bolt", "field": "size", "pick": "max", "support": "tip_end"})
+        row = {"instruction": "Stand the longer bolt on its head.", "tray": [0, 0], "candidates": {
+            "P1": {"kind": "bolt", "xy": [0, 0], "extents_m": {"length": {"left": 0.05}}},
+            "P2": {"kind": "nut", "xy": [0, 0], "extents_m": {"length": {"right": 0.07}}},
+        }}
+        no_comparison = (None, None, "unavailable size ranking")
+        self.assertEqual(typed_choice(row, intent), no_comparison)
+        row["candidates"]["P2"]["kind"] = "bolt"
+        self.assertEqual(typed_choice(row, intent), ("P2", "head_down", None))
+        row["candidates"]["P2"]["extents_m"] = {}
+        self.assertEqual(typed_choice(row, intent), no_comparison)
+
+    def test_hidden_replay_scoring_does_not_match_outside_the_part_footprint(self):
+        truth = {"small": {"xy": [0, 0], "footprint": 0.02},
+                 "large": {"xy": [0, 0.10], "footprint": 0.03}}
+        self.assertEqual(associate([0, 0.01], truth), "small")
+        self.assertIsNone(associate([0, 0.05], truth))
 
 
 if __name__ == "__main__":

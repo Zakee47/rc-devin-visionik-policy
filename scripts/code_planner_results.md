@@ -90,3 +90,58 @@ The revised typed planner got **24/24 joint decisions in each composition slice*
 | GPT-4.1-mini cached reference | 0.937 s hosted request | not available |
 
 Generated the original Qwen code with a separate Linux network namespace, and generated all held-out responses and the revised typed responses inside the published [amd64 v13 runtime](https://github.com/lucasucal/reality-check-contestants/blob/8eda78fe605407ff01de3f8d2ab461b2601a3c72/runtime/release.json) with Docker `--network none` and no GPU devices. The runtime dependencies mounted alongside the benchmark were the Qwen GGUF and the pre-staged llama.cpp binding (including its bundled shared libraries and diskcache). Cold model load was 0.712 s in that run, with four CPU threads; memory is the maximum peak RSS recorded across generations, not the combined footprint of the judged policy. No hardware manipulation was evaluated.
+
+## Main-session resolver comparison (CPU)
+
+This is a **new replay of the team's hidden-style practice suite**, not a re-score of the main session's official-pack logs. Those raw detections were not available here. Capture used the model-factory resolver and perception from `ad42feb901d19a257da5b76de289bf91540bc43d`, team practice task definitions and eval profile from `c4ffdb3b22aeeaf310c725f519e593b79c64da5d`, and contestant engine `8eda78fe605407ff01de3f8d2ab461b2601a3c72`. Each h01–h10 reset (eval and public profiles, seeds 300–309) yielded the same instruction paired with two candidate tables:
+
+- **Camera:** RGB perception on CPU, real classifications, reset poses as estimated by the detector, and exported per-view extents. Engine truth is used only to score position matches (nearest reset XY within the part's footprint) and identify fixed injected initial choices, not as an input to either ranker.
+- **Ideal:** replace perception with actual reset parts, kinds, poses and dimensions; the identical true dimensions are supplied in two synthetic views. This is an oracle control for perception as a whole, not a claim that replacing just size values on the detected candidates fixes misclassification.
+
+The resolver is a postprocessor. Its replay seed plan stipulates the initial candidate (M33 washer for h04 and M16×50 bolt for h10, when there is a matching detection). If no matching detection exists, the initial ID is unresolved; there is no substitute Qwen choice. The candidate ID can be associated to the injected physical part even if the detected kind is incorrect, reflecting the fact that a VLM can refer to a position. An unresolved or wrong initial choice retained by the resolver is not a new pick by the rule. “Override” includes changing just the model label or pose. Typed intent selects independently of the injected plan; for a size comparison it returns no choice if fewer than two candidates of its requested kind are present or any is missing the requested measurement. Otherwise it ranks by the median across available views (even one view), without the resolver's nominal-class, common-view and agreement checks. This is the benchmark adapter, with no fallback to either Qwen's injected choice or the proxy rule.
+
+Only target choice is compared, not complete plans: h06 needs two same-kind steps and is not supported by the one-object prototype; h07 and h10 compare the bolt, not the other step, fixture seat or reference relation. For h08 the standing bolt is a reference, not a target to reorient. For h09 `standing` is judged as head-down; this is a requested pose, not success at placing it. Counts from camera and ideal are paired, not independent samples.
+
+### Reproduce the comparison
+
+With the private task/profile and baseline trees available at those commits, run the capture with **only the factory baseline and contestant engine** first on `PYTHONPATH`, from outside this policy repo (both repos otherwise share the `vlm_local` package name). Camera capture ran inside network-disabled `ghcr.io/lucasucal/rc-policy@sha256:2f1c2229eb45fd94bba7bdaf0bee623246d96f2664f24396ff41adc872842f99`, with no GPU devices and software MuJoCo rendering (`MUJOCO_GL=osmesa`, `LIBGL_ALWAYS_SOFTWARE=1`, `RC_RENDER_OFFSAMPLES=0`):
+
+```sh
+# Outside policy repo; absolute paths.
+PYTHONPATH="$FACTORY_BASELINE:$CONTESTANT_ENGINE" CUDA_VISIBLE_DEVICES= \
+  python "$POLICY/scripts/compare_hidden_resolver.py" capture "$SUITE" "$PRIVATE/snapshot.jsonl"
+
+# From the policy repo, with the staged CPU llama.cpp binding and GGUF above.
+CUDA_VISIBLE_DEVICES= python -m scripts.compare_hidden_resolver score "$PRIVATE/snapshot.jsonl" \
+  "$PRIVATE/intent-cache.json" "$PRIVATE/details.jsonl" --weights "$GGUF"
+python -m scripts.compare_hidden_resolver paraphrases "$FACTORY_BASELINE"
+```
+
+The score command writes per-seed selected targets, truth, decisions, measurement availability, pose and intent to the private JSONL. Subsequent runs reuse the cache without requiring weights. The private task texts, scene snapshots, generated intent and per-seed details are not committed.
+
+### Results
+
+Each cell is correct physical targets out of 20 (eval + public). The camera ceiling reports position-matched detections **with the right kind**, then detections with any kind.
+
+| Task | Camera ceiling: right kind / any kind | Camera: resolver / typed | Ideal: resolver / typed |
+|---|---:|---:|---:|
+| h01 larger bolt | 17 / 20 | 3 / 9 | 20 / 20 |
+| h02 smaller nut | 20 / 20 | 4 / 11 | 20 / 20 |
+| h03 largest nut | 20 / 20 | 11 / 19 | 20 / 20 |
+| h04 smallest washer | 0 / 20 | 0 / 0 | 20 / 0 |
+| h05 named M30 bolt | 15 / 20 | 20 / 2 | 20 / 0 |
+| h06 two nuts | — | 20 / n/a (both target IDs) | 20 / n/a (both target IDs) |
+| h07 bolt through washer (bolt only) | 19 / 20 | 20 / 2 | 20 / 4 |
+| h08 washer over bolt (washer only) | 0 / 20 | 20 / 0 | 20 / 10 |
+| h09 standing bolt (target only) | 20 / 20 | 20 / 0 | 20 / 0 |
+| h10 longer/larger bolt (bolt only) | 16 / 20 | 0 / 7 | 20 / 16 |
+| **Total excluding h06 (out of 180)** | **127 / 180** | **98 / 50** | **180 / 90** |
+
+The resolver retains the injected correct target on h05 and h07–h09, so those target scores are **not** evidence that the resolver can choose those objects independently; they reflect the complete replay arm's given starting plan. The most direct selection comparison is h01–h04 and h10, where every injected choice was wrong or missing: **18/100 vs. 46/100** on camera, **100/100 vs. 76/100** on ideal, resolver then typed. Size parsed as expected in all 100 of those camera episodes. The h02 typed gain should not be attributed to looser measured-size ranking: it proposed a leftmost selector on these poses.
+
+- **h04: no rescue.** In 20/20 camera resets the M33 was the only candidate labeled washer. The true M16 was position-matched in 20/20, but labeled nut; the M20 was also labeled nut. The resolver parsed the minimum, abstained, and kept the M33. Giving the same measurements to typed intent did not help: it incorrectly proposed **leftmost** for all three h04 phrasings and picked the only washer. With ideal kinds and sizes the resolver fixed 20/20; typed intent still chose the M20 on these layouts. Measurement overlap wasn't necessary to explain these misses: if the position-matched washer blobs were relabeled using truth, the M16 would be smallest by median in 20/20, with observed sizes across views **9.2–30.9 mm** vs. **34.0–54.2 mm** (M20) and **57.6–89.6 mm** (M33). This is a scoring-only check, not a demonstrated relabeling algorithm.
+- **h10: a partial rescue with weaker evidence.** Eight camera resets had fewer than two bolt candidates; the other 12 had fewer than two common measurement views. The resolver did not rank any and retained the wrong short bolt in 19 cases (one injection unresolved). Typed intent got **4/10 eval and 3/10 public** right, all with exactly two detected bolts and just **one common length view**. It made six wrong picks (one unmatched to a physical part) and returned no choice in seven. With ideal inputs it got 16/20 vs. the resolver's 20/20; one wording repeatedly triggered a rightmost rather than a length comparison.
+- **Orientation:** h09 target + head-down was **10/20 resolver vs. 0/20 typed** in both conditions. The resolver recognized an explicit standing instruction on those 10. The prototype proposed an unnecessary minimum-size selection in all h09 prompts and usually returned no choice (17/20 camera, 20/20 ideal); orientation grounding only operates after a target is chosen. On h08 neither method issued an unsolicited pose; the prototype cannot express the washer-on-bolt relation.
+- **Held-out paraphrases:** the resolver parser returned no relevant size or pose attribute for all 12 phrases, including **0/6** applicable size requests and **0/4** explicit support requests. Ordinal, spatial and tray-relative phrases aren't part of its supported function, so a null attribute there is not a size-parser error. On the same frozen phrases with synthetic scenes, grounded typed intent got **37/72 joint** overall and **24/24 joint** on size plus support; these are typed-planner results versus resolver parser coverage, not a replay of a full resolver-seeded plan.
+
+**Conclusion:** typed intent can recover some h10 and other camera picks by ranking with less corroboration, and covers some phrasings the regex cannot. It does not fix missing or misclassified perception, and it introduces avoidable language errors even with ideal inputs. Keep the resolver for literal requests; test a separately gated one-view fallback and improve washer classification before considering typed intent as a replacement. None of this measures manipulation success.
