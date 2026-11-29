@@ -1,7 +1,9 @@
+import json
 import unittest
 
 from scripts.eval_code_planner import FAMILIES, SCENES, scene
 from vlm_local.code_planner import Goal, Part, ProgramError, compile_program, size_rule, with_fallback
+from vlm_local.intent_planner import compile_intent, ground_orientation
 
 
 class CodePlannerTest(unittest.TestCase):
@@ -78,6 +80,27 @@ class CodePlannerTest(unittest.TestCase):
                 self.assertEqual(sum(part.kind == family.kind for part in parts), family.count)
                 target_ids.add(expected.part)
             self.assertGreater(len(target_ids), 1)
+
+    def test_contact_grounding_uses_physical_support_instead_of_head_tip_mentions(self):
+        for phrase, expected in (
+            ("Stand the shortest bolt on its head.", "head_down"),
+            ("Set the bolt with the tip pointing down.", "head_up"),
+            ("Use the bolt whose tip is farthest from its head.", "unspecified"),
+            ("Do not put the bolt on its head.", "unspecified"),
+            ("Stand the bolt on its head with its head up.", "unspecified"),
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(ground_orientation(phrase, Goal("P6"), self.parts), Goal("P6", expected))
+        self.assertEqual(ground_orientation("stand it on its head", Goal("P9"), self.parts), Goal("P9"))
+
+    def test_intent_executor_validates_fields_and_resolves_the_middle_candidate(self):
+        intent = {"kind": "washer", "field": "size", "pick": "median", "support": "not_requested"}
+        program = compile_intent(json.dumps(intent))
+        self.assertEqual(program(self.parts, (0, 0)), Goal("P7"))
+        self.assertEqual(program(self.parts[::-1], (0, 0)), Goal("P7"))
+        for update in ({"pick": 1}, {"support": "head_end"}, {"part": "P9"}):
+            with self.subTest(update=update), self.assertRaises(ProgramError):
+                compile_intent(json.dumps(intent | update))
 
 
 if __name__ == "__main__":

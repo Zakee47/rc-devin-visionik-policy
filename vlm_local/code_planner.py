@@ -94,6 +94,15 @@ class ProgramError(ValueError):
     pass
 
 
+def rank_parts(parts: tuple[Part, ...], field: str, descending: bool,
+               tray: tuple[float, float]) -> tuple[Part, ...]:
+    if field == "tray_distance":
+        key = lambda p: math.hypot(p.left_mm - tray[0], p.front_mm - tray[1])
+    else:
+        key = lambda p: getattr(p, field)
+    return tuple(sorted(parts, key=key, reverse=descending))
+
+
 def _strip_fence(source: str) -> str:
     source = source.strip()
     fence = re.fullmatch(r"```(?:python)?\n(.*)\n```", source, flags=re.S)
@@ -150,11 +159,7 @@ def compile_program(source: str) -> Program:
         def rank(candidates, field, descending):
             if type(candidates) is not tuple or field not in FIELDS or type(descending) is not bool:
                 raise ProgramError("invalid rank arguments")
-            if field == "tray_distance":
-                key = lambda p: math.hypot(p.left_mm - tray[0], p.front_mm - tray[1])
-            else:
-                key = lambda p: getattr(p, field)
-            return tuple(sorted(candidates, key=key, reverse=descending))
+            return rank_parts(candidates, field, descending, tray)
 
         def at(candidates, index):
             if type(candidates) is not tuple or type(index) is not int or not 0 <= index < len(candidates):

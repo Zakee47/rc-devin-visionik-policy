@@ -53,3 +53,40 @@ Research that suggests alternatives:
 - [ProgPrompt](https://progprompt.github.io/) grounds plans in available actions and object names and adds executable state checks. Here that suggests typed capability checks before accepting a placement, especially for orientation.
 - [PICARD](https://arxiv.org/abs/2109.05093) constrains decoding against a grammar rather than rejecting malformed code after generation. Its SQL result does not establish robotics accuracy, but the method fits a tiny typed intent schema and targets the observed syntax failures.
 - [VoxPoser](https://voxposer.github.io/) represents spatial constraints as composable value maps over a scene. This is more relevant if relative placement needs geometric reasoning; measured scalar ranking is simpler for the current part-selection problem.
+
+## CPU-only Qwen follow-up
+
+Replay the original and held-out comparisons without model dependencies:
+
+```sh
+python -m scripts.eval_local_code_planner
+```
+
+For fresh inference, pre-stage the [Qwen2.5-Coder-1.5B-Instruct Q4_K_M GGUF](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/tree/f86cb2c1fa58255f8052cc32aeede1b7482d4361) and the CPU build of `llama-cpp-python==0.3.38` before disconnecting the network. The model file's SHA-256 is `cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046`. Run `python -m scripts.eval_local_code_planner --weights /path/to/model.gguf --cache /path/to/new-cache.json`. The runner takes a local path only and sets `n_gpu_layers=0`. The checked-in cache records one greedy generation per prompt, per method.
+
+- The original 32 phrases are unchanged. The additional 12 held-out phrases were fixed before generation and not used for prompt or contact-rule tuning. Four are size + orientation, balanced across head-end and tip-end support. Both splits reuse the same six-scene construction, so the second split tests wording, not distribution shift in perception.
+- The raw code condition reuses the original hosted prompt. The typed-intent condition constrains JSON decoding to the schema and evaluates it deterministically, including a middle-rank primitive. Both conditions also report an optional, identical orientation grounding pass: use a single explicit physical support cue (e.g. “on its head” or “tip pointing up”) for the selected bolt. Missing, negated, or conflicting cues leave the original proposal unchanged. It is not a general parser for negated or state-dependent orientation.
+- On the original composition slice, raw Qwen code returned the longest bolt in all four shortest-bolt prompts; grounding contact fixed orientation but did not fix selection. The first typed schema had both sort order and a rank field and also chose the wrong bolt on three of four prompts. The revised schema uses a single `pick` operator (`min`, `max`, etc.) and contrastive size/contact examples. The revised prompt was finalized before any held-out generation.
+- The pinned policy weights contain Qwen3-VL-8B and the detector, and the existing VLM wrapper calls CUDA even during text generation. The Qwen2.5-Coder GGUF is a separate, smaller model, not the model already shipping in that snapshot. The shipped runtime's locked packages do not include the CPU llama.cpp binding; it must be staged with the weights. No files on the default judged path were changed.
+
+| Planner | Original target / orientation / joint | Original size + orientation joint | Held-out target / orientation / joint | Held-out size + orientation joint |
+|---|---:|---:|---:|---:|
+| Size-rule proxy | 53.6% / 62.5% / 28.6% | 0.0% | 31.9% / 66.7% / 23.6% | 0.0% |
+| Qwen code | 30.7% / 50.0% / 14.1% | 0.0% | 12.5% / 66.7% / 8.3% | 0.0% |
+| Qwen code + contact grounding | 30.7% / 62.5% / 23.4% | 0.0% | 12.5% / 75.0% / 12.5% | 12.5% |
+| Qwen typed intent | 73.4% / 84.4% / 57.8% | 100.0% | 51.4% / 91.7% / 43.1% | 75.0% |
+| Qwen typed intent + contact grounding | 73.4% / 93.8% / 67.2% | 100.0% | 51.4% / 100.0% / 51.4% | 100.0% |
+| GPT-4.1-mini code (cached reference) | 96.9% / 87.5% / 84.4% | 50.0% | Not run | Not run |
+
+Local methods and the proxy scored 192 original and 72 held-out decisions; the composition slices each contain four phrases × six scenes. The cached hosted reference used three generations per phrase. The final fetch and search of the policy repo's remote branches found only the prototype size rule, not the main session's generalized rule. The existing fixture-specific selectors are not that new rule, so the comparator remains the labeled proxy.
+
+The revised typed planner got **24/24 joint decisions in each composition slice** with contact grounding, versus **18/24** held-out for typed intent alone. This does not imply 100% generalization: across all held-out requests the grounded model got 51.4% joint, frequently confusing size, spatial position and tray distance. Local code fell back on 48/192 original and 36/72 held-out decisions; the final typed planner fell back on 6/192 original and 0/72 held-out decisions. Its one rejected original intent assigned head support to a nut. The first typed schema was stronger overall on the original split (78.1% joint with contact grounding), but worse on composition (25.0%); we did not evaluate it on the held-out split.
+
+| Compute | Median generation time | Peak process memory |
+|---|---:|---:|
+| Size-rule proxy | no generation; 0.004 ms local rule CPU median in original replay | not separately measured |
+| Qwen code | 4.339 s | 1,961.5 MiB shared model process peak |
+| Qwen typed intent | 1.493 s | same process |
+| GPT-4.1-mini cached reference | 0.937 s hosted request | not available |
+
+Generated the original Qwen code with a separate Linux network namespace, and generated all held-out responses and the revised typed responses inside the published [amd64 v13 runtime](https://github.com/lucasucal/reality-check-contestants/blob/8eda78fe605407ff01de3f8d2ab461b2601a3c72/runtime/release.json) with Docker `--network none` and no GPU devices. The runtime dependencies mounted alongside the benchmark were the Qwen GGUF and the pre-staged llama.cpp binding (including its bundled shared libraries and diskcache). Cold model load was 0.712 s in that run, with four CPU threads; memory is the maximum peak RSS recorded across generations, not the combined footprint of the judged policy. No hardware manipulation was evaluated.
