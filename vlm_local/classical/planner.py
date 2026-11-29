@@ -14,12 +14,14 @@ import logging
 import math
 import os
 from dataclasses import replace
+from itertools import chain
 from typing import Any, Iterator
 
 import numpy as np
 
 from . import v13_cell as V13  # v13 port
-from .carry import carry_height, safe_carry_enabled
+from .carry import (CARRY_CLEARANCE_M, bolt_fixture_carry, carry_clearance, cartesian_path, elevated_carry_height,
+                    joint_path, safe_carry_enabled)
 from .kinematics import (
     HOME_Q,
     NUM_JOINTS,
@@ -256,12 +258,59 @@ class EpisodeController:
             "RC_PART_GRIP_TABLE", lambda: PART_GRIP_THRESHOLDS.get(model, default), default,
         )
 
-    def _carry_height(self, base: float, model: str, seat: str, mode: str, *, rotate_to_insert: bool = False) -> float:
-        if not safe_carry_enabled():
+    def _carry_height(self, base, model, seat, mode, fixture_xy, fixture_yaw, path, held_pose, *,
+                      rotate_to_insert=False):
+        if not safe_carry_enabled() or not bolt_fixture_carry(model, seat):
             return base
-        return self._with_optimization(
-            "RC_SAFE_CARRY", lambda: carry_height(base, model, seat, mode, rotate_to_insert=rotate_to_insert), base,
+
+        def predict():
+            part_center, part_axis = held_pose()
+            part, gripper = carry_clearance(path(), model, part_center, part_axis, fixture_xy, fixture_yaw)
+            height = base
+            if min(part, gripper) < CARRY_CLEARANCE_M:
+                height = elevated_carry_height(base, model, mode, rotate_to_insert=rotate_to_insert)
+            if hasattr(self, "_log"):
+                self._log("carry_clearance", model=model, seat=seat, part_m=round(part, 5),
+                          gripper_m=round(gripper, 5), raised=bool(height > base))
+            return height
+
+        return self._with_optimization("RC_SAFE_CARRY", predict, base)
+
+    def _execute_bolt_transfer(self, model, seat, fixture_xy, fixture_yaw, s_pre, s_ins, rot, part_center, *,
+                               phase_guard=False):
+        s_transit = np.array([s_pre[0], s_pre[1], 0.275], dtype=np.float64)
+        q_cur = self.q_target.copy()
+        q_ins = self.ik.solve(s_ins, rot, q_cur, wrist_up=True).q
+        q_pre = self.ik.solve(s_pre, rot, q_ins, wrist_up=True).q
+        q_transit = self.ik.solve(s_transit, rot, q_pre, wrist_up=True).q
+        q_mid = None
+        if q_cur[4] * q_transit[4] < 0.0:
+            q_mid = 0.5 * (q_cur + q_transit)
+            q_mid[1] = min(float(q_mid[1]), -1.55)
+            q_mid[2] = min(float(q_mid[2]), 1.75)
+        waypoints = (q_transit,) if q_mid is None else (q_mid, q_transit)
+        lift_z = self._carry_height(
+            s_transit[2], model, seat, "lying", fixture_xy, fixture_yaw,
+            lambda: chain(joint_path(q_cur, waypoints),
+                          cartesian_path(fk_pose(q_transit), (s_pre, rot))),
+            lambda: (part_center, (-1.0, 0.0, 0.0)), rotate_to_insert=True,
         )
+        if lift_z > s_transit[2]:
+            cur_p, cur_r = fk_pose(q_cur)
+            if lift_z > cur_p[2]:
+                yield from self._move_cartesian(
+                    np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.024, settle=2,
+                )
+            s_transit[2] = lift_z
+            motion = self._move_cartesian(
+                s_transit, rot, 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+            )
+        else:
+            if q_mid is not None:
+                yield from self._move_joint(q_mid, 0.0, settle=0)
+            motion = self._move_joint(q_transit, 0.0, settle=2)
+        yield from self._bolt_transit_motion(motion) if phase_guard else motion
+        return s_transit
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
@@ -1199,9 +1248,8 @@ class EpisodeController:
             yield from self._grip_hold(0.0, steps=14, early_stop=True)
             self.motion_phase = "transit"
             cur_p, cur_r = fk_pose(self.q_target)
-            lift_z = self._carry_height(0.28, goal.part_model, goal.seat_id, "lying", rotate_to_insert=True)
             yield from self._move_cartesian(
-                np.array([cur_p[0], cur_p[1], lift_z], dtype=np.float64),
+                np.array([cur_p[0], cur_p[1], 0.28], dtype=np.float64),
                 cur_r,
                 0.0,
                 pos_speed=0.024,
@@ -1220,7 +1268,7 @@ class EpisodeController:
                     continue
 
             # 4. Compute exact insertion pose using pure proprio + known M16 bolt geometry
-            seats, fyaw, _ = self._get_filtered_fixture()
+            seats, fyaw, fixture_xy = self._get_filtered_fixture()
             seat_xyz = seats[goal.seat_id]
             top_z = float(seat_geom["top_z"])
             # Bolt shank center on table is ~0.0103 m above table; ee_at_grasp[2] gives exact z_s
@@ -1265,26 +1313,9 @@ class EpisodeController:
             )
 
             self.motion_phase = "transit"
-            elevated_transit = lift_z > 0.28
-            s_transit = np.array([s_pre[0], s_pre[1], lift_z if elevated_transit else 0.275], dtype=np.float64)
-            if elevated_transit:
-                yield from self._bolt_transit_motion(self._move_cartesian(
-                    s_transit, rot_insert, 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
-                ))
-            else:
-                # Solve wrist-up IK backwards from s_ins -> s_pre -> s_transit to stay on ONE wrist-up branch
-                q_ins_ref = self.ik.solve(s_ins, rot_insert, self.q_target, wrist_up=True).q
-                q_pre_ref = self.ik.solve(s_pre, rot_insert, q_ins_ref, wrist_up=True).q
-                q_transit = self.ik.solve(s_transit, rot_insert, q_pre_ref, wrist_up=True).q
-
-                # Safe elevated midpoint if flipping wrist_2 sign across 0
-                q_cur = self.q_target.copy()
-                if q_cur[4] * q_transit[4] < 0.0:
-                    q_mid = 0.5 * (q_cur + q_transit)
-                    q_mid[1] = min(float(q_mid[1]), -1.55)
-                    q_mid[2] = min(float(q_mid[2]), 1.75)
-                    yield from self._move_joint(q_mid, 0.0, settle=0)
-                yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
+            s_transit = yield from self._execute_bolt_transfer(
+                goal.part_model, goal.seat_id, fixture_xy, fyaw, s_pre, s_ins, rot_insert, p_s_b, phase_guard=True,
+            )
             self.motion_phase = "contact"
             yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
 

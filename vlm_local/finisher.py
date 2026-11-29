@@ -19,7 +19,7 @@ Interface (kept free of controller internals so it can later sit on top of a lea
 
 MotionHost protocol (provided by `EpisodeController`): q_target, ik, proprio (ee_pos, ee_rot, gripper, joint_pos/vel),
 scene, tracker, `_emit_toward/_emit_hold/_move_cartesian/_move_joint/_grip_hold/_move_to_vantage/
-_get_filtered_fixture/_observe_target/_select` -- the same primitives the old skills use.
+_get_filtered_fixture/_observe_target/_select/_execute_bolt_transfer`.
 
 Everything geometric is derived from `FASTENER_GEOM` (part) and `SEAT_LOCAL_GEOM` (seat); nothing is M16- or M30-specific.
 """
@@ -126,7 +126,7 @@ class PlacementFinisher:
         """Insert/seat the held part, release only when aligned, retreat, then verify from the cameras."""
         c = self.c
         sg = SEAT_LOCAL_GEOM[seat_id]
-        seats, fyaw, _ = c._get_filtered_fixture()
+        seats, fyaw, fixture_xy = c._get_filtered_fixture()
         seat_xyz = np.asarray(seats[seat_id], float)
         if held.kind == "bolt":
             plan = self._bolt_plan(held, seat_id, sg, seat_xyz, fyaw)
@@ -135,7 +135,7 @@ class PlacementFinisher:
         plan["seat_id"] = seat_id
         stages: list[dict[str, Any]] = []
 
-        yield from self._approach(plan)
+        yield from self._approach(plan, held, fixture_xy)
         yield from self._refine_held(plan, held)
         released_ok = False
         for attempt in range(self.max_release_tries):
@@ -177,9 +177,8 @@ class PlacementFinisher:
         clearance = seat_clearance(held.model, seat_id)
         return {
             "kind": "bolt", "rot": rot, "s_pre": s_pre, "s_end": s_ins, "wrist_up": True, "grip": 0.0,
-            "s_transit": np.array([s_pre[0], s_pre[1], self.c._carry_height(
-                0.275, held.model, seat_id, "lying", rotate_to_insert=True,
-            )]), "g_release": 0.65,
+            "s_transit": np.array([s_pre[0], s_pre[1], 0.275]), "g_release": 0.65,
+            "part_center": p_s_b,
             "clearance": clearance, "chamfer": float(sg["chamfer"]), "stall_lag": 0.006, "stall_margin": 0.004,
             "seat_xyz": seat_xyz, "fyaw": fyaw, "pad_tip": pad_tip,
             "xy_tol": max(self.tol.xy_floor, 0.5 * clearance + 0.001),
@@ -206,24 +205,12 @@ class PlacementFinisher:
         }
 
     # ---------------------------------------------------------------- motion
-    def _approach(self, p: dict) -> Iterator[StepCommand]:
+    def _approach(self, p: dict, held: HeldPart, fixture_xy: np.ndarray) -> Iterator[StepCommand]:
         c = self.c
-        if p["kind"] == "bolt" and p["s_transit"][2] > 0.275:
-            yield from c._move_cartesian(
-                p["s_transit"], p["rot"], 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+        if p["kind"] == "bolt":
+            p["s_transit"] = yield from c._execute_bolt_transfer(
+                held.model, p["seat_id"], fixture_xy, p["fyaw"], p["s_pre"], p["s_end"], p["rot"], p["part_center"],
             )
-            yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3, wrist_up=True)
-        elif p["kind"] == "bolt":
-            q_ins = c.ik.solve(p["s_end"], p["rot"], c.q_target, wrist_up=True).q
-            q_pre = c.ik.solve(p["s_pre"], p["rot"], q_ins, wrist_up=True).q
-            q_tr = c.ik.solve(p["s_transit"], p["rot"], q_pre, wrist_up=True).q
-            q_cur = c.q_target.copy()
-            if q_cur[4] * q_tr[4] < 0.0:                    # flip of wrist_2 sign: go through an elevated mid pose
-                q_mid = 0.5 * (q_cur + q_tr)
-                q_mid[1] = min(float(q_mid[1]), -1.55)
-                q_mid[2] = min(float(q_mid[2]), 1.75)
-                yield from c._move_joint(q_mid, 0.0, settle=0)
-            yield from c._move_joint(q_tr, 0.0, settle=2)
             yield from c._move_cartesian(p["s_pre"], p["rot"], 0.0, pos_speed=0.016, settle=3, wrist_up=True)
         else:
             yield from c._move_cartesian(p["s_transit"], p["rot"], 0.0, pos_speed=0.025, rot_speed=0.16, settle=2)

@@ -104,8 +104,7 @@ class PlacementV2Mixin:
                 continue
             yield from self._grip_hold(0.0, steps=14, early_stop=True)
             cur_p, cur_r = fk_pose(self.q_target)
-            lift_z = self._carry_height(0.28, model, goal.seat_id, "lying", rotate_to_insert=True)
-            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.024, settle=2)
+            yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], 0.28]), cur_r, 0.0, pos_speed=0.024, settle=2)
             if self.proprio["gripper"] < min_grip or self.proprio["gripper"] > 0.65:
                 yield from self._grip_hold(0.55, steps=8, early_stop=True, want_vision=True)
                 continue

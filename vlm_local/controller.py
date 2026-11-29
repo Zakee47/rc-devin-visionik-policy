@@ -19,6 +19,7 @@ import numpy as np
 from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, PAD_TIP_WASHER, down_mat, fk_pose,
                                    nearest_pi_yaw)
 from .classical import v13_cell as V13
+from .classical.carry import cartesian_path
 from .classical.planner import EpisodeController, StepCommand
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
@@ -201,7 +202,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
             mode = meta.get("mode", "flat")
             yield from self._grip_hold(0.0, steps=16 if goal.part_kind == "washer" else 14, early_stop=True)
             cur_p, cur_r = fk_pose(self.q_target)
-            lift_z = self._carry_height(0.28 if goal.part_kind != "bolt" else 0.295, goal.part_model, goal.seat_id, mode)
+            lift_z = 0.28 if goal.part_kind != "bolt" else 0.295
             yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.026, settle=1)
             g_now = self.proprio["gripper"]
             if g_now < min_grip or g_now > 0.78:
@@ -210,12 +211,27 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 continue
             # fresh look from the lifted pose (destination part may have moved), then carry
             yield self._emit_hold(0.0, want_vision=True)
-            seats, fyaw, _ = self._get_filtered_fixture()
+            seats, fyaw, fixture_xy = self._get_filtered_fixture()
             dxy = self._dest_xy(goal, seats)
             surf = self._surface_z(goal, seats)
             cur_yaw = self._cur_ee_yaw()
             place_yaw = nearest_pi_yaw(fyaw + math.pi / 2.0, cur_yaw) if (goal.part_kind == "bolt" and mode == "lying") else cur_yaw
             rot = down_mat(place_yaw)
+
+            def held_pose():
+                part, grasp_rot = meta["part"], meta["grasp_rot"]
+                return grasp_rot.T @ (part.position - meta["grasp_ee_pos"]), grasp_rot.T @ part.axis
+
+            safe_z = self._carry_height(
+                lift_z, goal.part_model, goal.seat_id, mode, fixture_xy, fyaw,
+                lambda: cartesian_path(fk_pose(self.q_target), (np.array([*dxy, lift_z]), rot)),
+                held_pose,
+            )
+            if safe_z > lift_z:
+                cur_p, cur_r = fk_pose(self.q_target)
+                yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], safe_z]), cur_r, 0.0,
+                                                pos_speed=0.026, settle=1)
+                lift_z = safe_z
             yield from self._move_cartesian(np.array([dxy[0], dxy[1], lift_z]), rot, 0.0, pos_speed=0.028, rot_speed=0.18, settle=2)
             if self.proprio["gripper"] < min_grip:
                 yield from self._grip_hold(0.75, steps=8, early_stop=True, want_vision=True)
