@@ -13,8 +13,8 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .classical.kinematics import (PAD_TIP_NUT_FLAT, closest_hex_yaw, fk_pose, site_rot_from_zx, site_rot_from_zy)
-from .classical.planner import StepCommand, _min_grip_for_part
+from .classical.kinematics import active_embodiment, closest_hex_yaw, fk_pose, site_rot_from_zx, site_rot_from_zy
+from .classical.planner import StepCommand
 from .classical.scene_interface import FASTENER_GEOM, SEAT_LOCAL_GEOM
 from .finisher import (HeldPart, PlacementFinisher, bolt_axis_height_when_lying, bolt_grasp_d_along, bolt_pad_tip)
 
@@ -66,7 +66,7 @@ class PlacementV2Mixin:
         grasp_y_yaw = closest_hex_yaw(self._cur_y_yaw(), part.yaw)
         rot = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), np.array([math.cos(grasp_y_yaw), math.sin(grasp_y_yaw), 0.0]))
         pos = part.position
-        grasp_pos = np.array([float(pos[0]), float(pos[1]), pad_bottom + PAD_TIP_NUT_FLAT])
+        grasp_pos = np.array([float(pos[0]), float(pos[1]), pad_bottom + active_embodiment.get().gripper.pad_tip_nut_flat])
         return grasp_pos, rot, 0.78, 0.25, {"grasp_y_yaw": grasp_y_yaw, "pad_bottom": pad_bottom, "model": model}
 
     # ---------------------------------------------------------------- bolt -> bore
@@ -74,7 +74,7 @@ class PlacementV2Mixin:
         if not (self.placement_v2 and PLACEMENT_V2_BOLT):
             yield from super()._execute_bolt_hole_goal(goal)
             return
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         placements = 0
         for attempt in range(4):
             self.tracker.reset_part()
@@ -122,7 +122,7 @@ class PlacementV2Mixin:
         if not self.placement_v2:
             yield from super()._execute_nut_pocket_goal(goal)
             return
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         placements = 0
         for attempt in range(4):
             self.tracker.reset_part()

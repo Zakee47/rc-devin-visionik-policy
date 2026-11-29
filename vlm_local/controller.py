@@ -16,9 +16,9 @@ from typing import Any, Iterator
 
 import numpy as np
 
-from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT_FLAT, PAD_TIP_WASHER, active_embodiment, down_mat, fk_pose,
-                                   nearest_pi_yaw)
-from .classical.planner import EpisodeController, StepCommand, _min_grip_for_part
+from .classical.carry import cartesian_path
+from .classical.kinematics import active_embodiment, down_mat, fk_pose, nearest_pi_yaw
+from .classical.planner import EpisodeController, StepCommand
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
                                         matches_seat_size, select_target_part)
 from .plan import PlannedGoal
@@ -123,13 +123,14 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
 
     def _surface_z(self, goal, seats) -> float:
         """Height of the top surface the carried part will rest on at the destination."""
-        if goal.relation == "on" and goal.ref_part_kind == "bolt":
+        relation = getattr(goal, "relation", None)
+        if relation == "on" and goal.ref_part_kind == "bolt":
             geom = FASTENER_GEOM.get(goal.ref_model or "bolt_m30x100", FASTENER_GEOM["bolt_m30x100"])
             return geom["head_height"]  # washer resting on the head of a bolt standing on its head
         if goal.seat_id in SEAT_LOCAL_GEOM:
             g = SEAT_LOCAL_GEOM[goal.seat_id]
             return float(g["floor_z"] if g["kind"] == "tray" else g["top_z"])
-        if goal.relation == "on":
+        if relation == "on":
             return 0.03
         return TABLE_Z
 
@@ -174,7 +175,8 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
 
     # ------------------------------------------------------------------ generic pick -> carry -> drop skill
     def _execute_place_goal(self, goal) -> Iterator[StepCommand]:
-        min_grip = _min_grip_for_part(goal.part_model)
+        gripper = active_embodiment.get().gripper
+        min_grip = self._min_grip_for_part(goal.part_model)
         for attempt in range(4):
             self.tracker.reset_part()
             if attempt > 0:
@@ -210,27 +212,42 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
                 continue
             # fresh look from the lifted pose (destination part may have moved), then carry
             yield self._emit_hold(0.0, want_vision=True)
-            seats, fyaw, _ = self._get_filtered_fixture()
+            seats, fyaw, fixture_xy = self._get_filtered_fixture()
             dxy = self._dest_xy(goal, seats)
             surf = self._surface_z(goal, seats)
             cur_yaw = self._cur_ee_yaw()
             place_yaw = nearest_pi_yaw(fyaw + math.pi / 2.0, cur_yaw) if (goal.part_kind == "bolt" and mode == "lying") else cur_yaw
             rot = down_mat(place_yaw)
+
+            def held_pose():
+                part, grasp_rot = meta["part"], meta["grasp_rot"]
+                return grasp_rot.T @ (part.position - meta["grasp_ee_pos"]), grasp_rot.T @ part.axis
+
+            safe_z = self._carry_height(
+                lift_z, goal.part_model, goal.seat_id, mode, fixture_xy, fyaw,
+                lambda: cartesian_path(fk_pose(self.q_target), (np.array([*dxy, lift_z]), rot)),
+                held_pose,
+            )
+            if safe_z > lift_z:
+                cur_p, cur_r = fk_pose(self.q_target)
+                yield from self._move_cartesian(np.array([cur_p[0], cur_p[1], safe_z]), cur_r, 0.0,
+                                                pos_speed=0.026, settle=1)
+                lift_z = safe_z
             yield from self._move_cartesian(np.array([dxy[0], dxy[1], lift_z]), rot, 0.0, pos_speed=0.028, rot_speed=0.18, settle=2)
             if self.proprio["gripper"] < min_grip:
                 yield from self._grip_hold(0.75, steps=8, early_stop=True, want_vision=True)
                 continue
             # lowest allowed palm z: part bottom ~ surface + clearance
             if goal.part_kind == "washer":
-                drop_z = surf + 0.006 + PAD_TIP_WASHER + (0.004 if goal.relation == "on" else 0.0)
+                drop_z = surf + 0.006 + gripper.pad_tip_washer + (0.004 if getattr(goal, "relation", None) == "on" else 0.0)
             elif goal.part_kind == "nut":
-                drop_z = surf + 0.0145 + 0.010 + PAD_TIP_NUT_FLAT
+                drop_z = surf + 0.0145 + 0.010 + gripper.pad_tip_nut_flat
             elif mode == "standing":
-                drop_z = surf + 0.036 + PAD_TIP_BOLT_M30
+                drop_z = surf + 0.036 + gripper.pad_tip_bolt_m30
             elif mode == "leaning":
-                drop_z = surf + 0.032 + PAD_TIP_BOLT_M30
+                drop_z = surf + 0.032 + gripper.pad_tip_bolt_m30
             else:
-                drop_z = surf + 0.018 + PAD_TIP_BOLT_M30
+                drop_z = surf + 0.018 + gripper.pad_tip_bolt_m30
             yield from self._move_cartesian(np.array([dxy[0], dxy[1], drop_z]), rot, 0.0, pos_speed=0.018, max_step=0.040, settle=2)
             g_rel = 0.82 if goal.part_kind in ("washer", "nut") else 0.72
             yield from self._grip_hold(g_rel, steps=10, early_stop=True)

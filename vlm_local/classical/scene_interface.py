@@ -572,6 +572,9 @@ def _in_reachable_table(pos: np.ndarray) -> bool:
     )
 
 
+in_reachable_table = _in_reachable_table
+
+
 def has_trusted_identity(part: PartEstimate, goal: GoalSpec) -> bool:
     identity = part.extra.get("v2_identity_confidence")
     return (part.raw_kind == goal.part_model and isinstance(identity, (int, float))
@@ -600,7 +603,8 @@ def select_target_part(
     *,
     min_confidence: float = 0.25,
     ignore_seated: bool = True,
-    exclude_positions: list[np.ndarray] | None = None,
+    exclude_decoys: list[PartEstimate] | None = None,
+    allow_duplicate_target: bool = False,
 ) -> PartEstimate | None:
     """Confidence-based selection of the best part matching `goal`."""
     def _is_forbidden(p: PartEstimate) -> bool:
@@ -619,10 +623,15 @@ def select_target_part(
         elif goal.selector == "nut":
             if role in ("decoy", "clutter") and goal.part_model == "nut_m30" and not has_trusted_identity(p, goal):
                 return True
-        if exclude_positions:
-            for ex in exclude_positions:
-                if float(np.linalg.norm(p.position[:2] - ex[:2])) < 0.045:
-                    return True
+        for decoy in exclude_decoys or ():
+            distance = float(np.linalg.norm(p.position[:2] - decoy.position[:2]))
+            if distance < 0.045 and not (
+                allow_duplicate_target and distance < 0.030
+                and role == "target" and decoy.role == "decoy"
+                and rk == goal.part_model == decoy.raw_kind
+                and p.confidence > decoy.confidence
+            ):
+                return True
         return False
 
     candidates = [

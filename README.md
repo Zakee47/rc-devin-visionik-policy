@@ -45,6 +45,11 @@ Never commit weights; `.gitignore` already excludes common checkpoint files.
 
 ## What is in here
 
+This release uses the public weights snapshot
+`Zakee47/rc-devin-visionik-policy@5f2561b07c5797eadacab4006ac9e76e3c36606b`.
+The part detector, target fix and upright grasp are enabled by default. Wrist NBV
+is disabled by default and needs separately provisioned twin assets to run.
+
 | Path | What it is |
 |---|---|
 | `policy/example.py` | The policy you edit: a tiny linear model loaded from `/weights/model.safetensors` |

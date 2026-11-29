@@ -13,24 +13,24 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from dataclasses import replace
+from itertools import chain
 from typing import Any, Iterator
 
 import numpy as np
 
 from . import v13_cell as V13  # v13 port
+from .carry import (CARRY_CLEARANCE_M, bolt_fixture_carry, carry_clearance, cartesian_path, elevated_carry_height,
+                    joint_path, safe_carry_enabled)
 from .kinematics import (
     HOME_Q,
     NUM_JOINTS,
-    PAD_HALF_WIDTH_X,
-    PAD_TIP_BOLT_M16,
-    PAD_TIP_BOLT_M30,
-    PAD_TIP_CLOSED,
-    PAD_TIP_NUT_FLAT,
-    PAD_TIP_WASHER,
+    ROBOTIQ_2F140,
     SAFE_STEP_LIMIT,
     UNLEAN_APPROACH_J3_MIN,
     BoundedDampedIK,
+    active_embodiment,
     axis_angle_to_mat,
     clearance_penalty,
     closest_hex_yaw,
@@ -58,6 +58,7 @@ from .scene_interface import (
     SceneEstimate,
     TemporalSceneFilter,
     has_trusted_identity,
+    in_reachable_table,
     is_part_in_seat,
     parse_task_goals,
     select_target_part,
@@ -70,6 +71,25 @@ WRIST_HOVER_HEIGHT_M = 0.100
 HIGH_TRANSIT_Z = 0.24
 TRAY_FAST_CARRY_MIN_Z = 0.25
 LOG = logging.getLogger(__name__)
+PART_GRIP_THRESHOLDS = {
+    "bolt_m16x50": 0.125,
+    "bolt_m24x70": 0.195,
+    "bolt_m30x100": 0.235,
+    "nut_m12": 0.080,
+    "nut_m16": 0.160,
+    "nut_m20": 0.205,
+    "nut_m24": 0.265,
+    "nut_m30": 0.335,
+    "nut_m36": 0.395,
+    "washer_m12": 0.130,
+    "washer_m16": 0.185,
+    "washer_m20": 0.225,
+    "washer_m33": 0.420,
+}
+
+
+def _part_grip_table_enabled() -> bool:
+    return os.environ.get("RC_PART_GRIP_TABLE", os.environ.get("RC_SMALL_WASHER_TRAY", "1")) == "1"
 
 
 def _fast_path_enabled() -> bool:
@@ -78,6 +98,18 @@ def _fast_path_enabled() -> bool:
 
 def _precise_place_enabled() -> bool:
     return os.environ.get("RC_PRECISE_PLACE", "1") == "1"
+
+
+def _standing_bolt_for_tip(part: PartEstimate, model: str) -> bool:
+    return (
+        part.kind == "bolt"
+        and part.raw_kind == model
+        and part.pose_hint == "standing"
+        and float(part.axis[2]) < -0.95
+        and part.confidence >= 0.65
+        and {"left", "right"}.issubset(part.extra.get("views") or ())
+        and not part.extra.get("occluded")
+    )
 
 
 def _nearest_high_wrist_goal(q_goal, q_start):
@@ -206,7 +238,7 @@ def _extract_proprio(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _min_grip_for_part(part_model: str) -> float:
+def _legacy_min_grip_for_part(part_model: str) -> float:
     if "washer" in part_model:
         return 0.34
     if "nut" in part_model:
@@ -230,7 +262,85 @@ class EpisodeController:
     """Step-driven closed-loop controller for one episode."""
 
     def _with_optimization(self, flag, operation, default):
-        return _with_optimization(self, flag, operation, default)
+        if flag != "RC_WRIST_NBV":
+            return _with_optimization(self, flag, operation, default)
+        try:
+            return operation()
+        except Exception as exc:
+            if not hasattr(self, "_nbv_fallback_exceptions"):
+                self._nbv_fallback_exceptions = []
+            self._nbv_fallback_exceptions.append(f"{type(exc).__name__}: {exc}")
+            LOG.warning("%s failed; using default planner path: %s", flag, exc)
+            return default
+
+    def nbv_summary(self) -> dict[str, Any]:
+        return {
+            "NBV_looks": int(getattr(self, "_nbv_looks_used", 0)),
+            "NBV_commits": int(getattr(self, "_nbv_commits", 0)),
+            "NBV_fallback_exceptions": list(getattr(self, "_nbv_fallback_exceptions", [])),
+        }
+
+    def _min_grip_for_part(self, model: str) -> float:
+        default = _legacy_min_grip_for_part(model)
+        if not _part_grip_table_enabled() or active_embodiment.get().gripper.model != ROBOTIQ_2F140.model:
+            return default
+        return self._with_optimization(
+            "RC_PART_GRIP_TABLE", lambda: PART_GRIP_THRESHOLDS.get(model, default), default,
+        )
+
+    def _carry_height(self, base, model, seat, mode, fixture_xy, fixture_yaw, path, held_pose, *,
+                      rotate_to_insert=False):
+        if not safe_carry_enabled() or not bolt_fixture_carry(model, seat):
+            return base
+
+        def predict():
+            part_center, part_axis = held_pose()
+            part, gripper = carry_clearance(path(), model, part_center, part_axis, fixture_xy, fixture_yaw)
+            height = base
+            if min(part, gripper) < CARRY_CLEARANCE_M:
+                height = elevated_carry_height(base, model, mode, rotate_to_insert=rotate_to_insert)
+            if hasattr(self, "_log"):
+                self._log("carry_clearance", model=model, seat=seat, part_m=round(part, 5),
+                          gripper_m=round(gripper, 5), raised=bool(height > base))
+            return height
+
+        return self._with_optimization("RC_SAFE_CARRY", predict, base)
+
+    def _execute_bolt_transfer(self, model, seat, fixture_xy, fixture_yaw, s_pre, s_ins, rot, part_center, *,
+                               phase_guard=False):
+        s_transit = np.array([s_pre[0], s_pre[1], active_embodiment.get().bolt_transit_z], dtype=np.float64)
+        q_cur = self.q_target.copy()
+        q_ins = self.ik.solve(s_ins, rot, q_cur, wrist_up=True).q
+        q_pre = self.ik.solve(s_pre, rot, q_ins, wrist_up=True).q
+        q_transit = self.ik.solve(s_transit, rot, q_pre, wrist_up=True).q
+        q_mid = None
+        if q_cur[4] * q_transit[4] < 0.0:
+            q_mid = 0.5 * (q_cur + q_transit)
+            q_mid[1] = min(float(q_mid[1]), -1.55)
+            q_mid[2] = min(float(q_mid[2]), 1.75)
+        waypoints = (q_transit,) if q_mid is None else (q_mid, q_transit)
+        lift_z = self._carry_height(
+            s_transit[2], model, seat, "lying", fixture_xy, fixture_yaw,
+            lambda: chain(joint_path(q_cur, waypoints),
+                          cartesian_path(fk_pose(q_transit), (s_pre, rot))),
+            lambda: (part_center, (-1.0, 0.0, 0.0)), rotate_to_insert=True,
+        )
+        if lift_z > s_transit[2]:
+            cur_p, cur_r = fk_pose(q_cur)
+            if lift_z > cur_p[2]:
+                yield from self._move_cartesian(
+                    np.array([cur_p[0], cur_p[1], lift_z]), cur_r, 0.0, pos_speed=0.024, settle=2,
+                )
+            s_transit[2] = lift_z
+            motion = self._move_cartesian(
+                s_transit, rot, 0.0, pos_speed=0.024, rot_speed=0.12, settle=3, wrist_up=True,
+            )
+        else:
+            if q_mid is not None:
+                yield from self._move_joint(q_mid, 0.0, settle=0)
+            motion = self._move_joint(q_transit, 0.0, settle=2)
+        yield from self._bolt_transit_motion(motion) if phase_guard else motion
+        return s_transit
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
@@ -249,8 +359,15 @@ class EpisodeController:
         self.scene: SceneEstimate | None = None
         self.want_vision: bool = True
         self.step_idx: int = 0
-        self._decoy_positions: list[np.ndarray] = []
+        self._decoys: list[PartEstimate] = []
+        self.target_fix_activations: set[str] = set()
+        self.lean_face_activations: set[str] = set()
         self.motion_phase = "transit"
+        self._nbv_looks_used: int = 0
+        self._nbv_commits: int = 0
+        self._nbv_fallback_exceptions: list[str] = []
+        self._nbv_resolved_goals: set[int] = set()
+        self._nbv_logs: list[dict[str, Any]] = []
 
         self._gen: Iterator[StepCommand] = self._run_episode()
 
@@ -267,8 +384,8 @@ class EpisodeController:
                     if any(has_trusted_identity(p, goal) for goal in self.goals):
                         continue
                     if (p.role or "").lower() in ("decoy", "large_bolt", "bolt_m24") and p.confidence >= 0.50:
-                        if not any(float(np.linalg.norm(p.position[:2] - d[:2])) < 0.04 for d in self._decoy_positions):
-                            self._decoy_positions.append(p.position.copy())
+                        if not any(float(np.linalg.norm(p.position[:2] - d.position[:2])) < 0.04 for d in self._decoys):
+                            self._decoys.append(p)
         self.step_idx += 1
 
         try:
@@ -474,12 +591,193 @@ class EpisodeController:
     ) -> PartEstimate | None:
         if self.scene is None:
             return None
-        return select_target_part(
-            self.scene,
-            goal,
-            min_confidence=min_confidence,
-            ignore_seated=ignore_seated,
-            exclude_positions=self._decoy_positions,
+        options = dict(min_confidence=min_confidence, ignore_seated=ignore_seated, exclude_decoys=self._decoys)
+        part = select_target_part(self.scene, goal, **options)
+        if part is None and self._decoys and os.environ.get("RC_TARGET_FIX", "1") == "1":
+            part = select_target_part(self.scene, goal, allow_duplicate_target=True, **options)
+            if part is not None:
+                self.target_fix_activations.add(goal.goal_id)
+        return part
+
+    def _nbv_resolve_target(self, goal: GoalSpec, *, grip: float = 0.75) -> Iterator[StepCommand]:
+        """NBV v3: policy-observable stereo trigger + Mask R-CNN wrist masks + twin silhouette margin gate.
+
+        Default-off (RC_WRIST_NBV=1). Wrapped in _with_optimization so any failure falls back
+        transparently to the default 88da04e planner path. Never overwrites calibrated stereo
+        or fixture/seat poses.
+        """
+        if os.environ.get("RC_WRIST_NBV", "0") != "1":
+            return
+        if id(goal) in self._nbv_resolved_goals:
+            return
+        max_looks = int(os.environ.get("RC_WRIST_NBV_MAX_LOOKS", "2"))
+        if self._nbv_looks_used >= max_looks or self.scene is None:
+            return
+
+        def _load_nbv():
+            from . import twin_nbv as NBV
+            return NBV
+
+        NBV = self._with_optimization("RC_WRIST_NBV", _load_nbv, None)
+        if NBV is None:
+            self._nbv_resolved_goals.add(id(goal))
+            return
+
+        pre_nbv_part = self._select(goal)
+        trig_res = self._with_optimization(
+            "RC_WRIST_NBV",
+            lambda: NBV.should_trigger_stereo_nbv(self.scene, goal, selected_part=pre_nbv_part),
+            (False, "error_fallback", None),
+        )
+        should_fire, trig_reason, trig_part = trig_res
+        self._nbv_logs.append({
+            "goal_kind": goal.part_kind,
+            "goal_model": getattr(goal, "part_model", None),
+            "trigger": bool(should_fire),
+            "reason": trig_reason,
+        })
+        if not should_fire:
+            self._nbv_resolved_goals.add(id(goal))
+            return
+
+        twin = self._with_optimization("RC_WRIST_NBV", NBV.get_twin_renderer, None)
+        if twin is None:
+            self._nbv_resolved_goals.add(id(goal))
+            return
+
+        fixture_observed = self.scene.fixture_xy is not None
+        fx_xy = self.scene.fixture_xy if fixture_observed else np.array([0.62, 0.16])
+        fx_yaw = float(self.scene.fixture_yaw)
+        fx_xyyaw = np.array([float(fx_xy[0]), float(fx_xy[1]), fx_yaw], dtype=np.float64)
+
+        if trig_part is not None:
+            search_xy = trig_part.position[:2].copy()
+            search_z = float(trig_part.position[2])
+        elif fixture_observed and goal.part_kind == "bolt":
+            search_xy = np.asarray(fx_xy, dtype=np.float64) + np.array([0.0, -0.095], dtype=np.float64)
+            search_z = 0.030
+        else:
+            clusters = self._with_optimization(
+                "RC_WRIST_NBV",
+                lambda: NBV.rank_candidate_clusters(self.scene, goal, exclude_decoys=self._decoys),
+                [],
+            )
+            if not clusters:
+                self._nbv_resolved_goals.add(id(goal))
+                return
+            _idx, cand_part, _hyps = clusters[0]
+            search_xy = cand_part.position[:2].copy()
+            search_z = float(cand_part.position[2])
+
+        prev_dirs: list[np.ndarray] = []
+        hyps: list[Any] = []
+        committed_hyp: Any | None = None
+        goal_looks = 0
+
+        while self._nbv_looks_used < max_looks and goal_looks < max_looks:
+            t_plan = time.perf_counter()
+            cur_xy = hyps[0].xy if hyps else search_xy
+            cur_z = float(hyps[0].position[2]) if hyps else search_z
+            cands = self._with_optimization(
+                "RC_WRIST_NBV",
+                lambda: NBV.generate_candidate_views(cur_xy, cur_z, self.q_target, self.ik),
+                [],
+            )
+            if not cands:
+                break
+
+            def _pick_view():
+                if goal_looks == 0:
+                    b = NBV._solve_named_view(
+                        "wrist_tilt30_ny_wide",
+                        np.array([cur_xy[0], cur_xy[1], cur_z], dtype=np.float64),
+                        0.34,
+                        60.0,
+                        -90.0,
+                        self.q_target,
+                        self.ik,
+                    )
+                    if b is None:
+                        b = next((c for c in cands if c.get("name") == "wrist_tilt30_ny"), cands[0])
+                    return b
+                if hyps:
+                    return NBV.select_disagreement_view(twin, cands, hyps, fx_xyyaw, self.q_target, prev_dirs)
+                return next(
+                    (c for c in cands if not any(float(np.dot(c["view_dir"], pv)) > 0.94 for pv in prev_dirs)),
+                    cands[0],
+                )
+
+            best = self._with_optimization("RC_WRIST_NBV", _pick_view, None)
+            plan_s = time.perf_counter() - t_plan
+            if best is None:
+                break
+
+            prev_dirs.append(best["view_dir"])
+            prev_phase = self.motion_phase
+            self.motion_phase = "transit"
+            try:
+                yield from self._move_joint(best["q"], grip, settle=2, want_vision=False)
+                yield self._emit_hold(grip, want_vision=True)
+            finally:
+                self.motion_phase = prev_phase
+
+            self._nbv_looks_used += 1
+            goal_looks += 1
+
+            upd_res = self._with_optimization(
+                "RC_WRIST_NBV",
+                lambda: NBV.update_hypotheses_v3_partdet(
+                    twin,
+                    self.obs,
+                    fx_xyyaw,
+                    goal,
+                    prev_hyps=hyps if hyps else None,
+                    fixture_observed=fixture_observed,
+                ),
+                (hyps, {"status": "error_fallback"}),
+            )
+            hyps, info = upd_res
+            self._nbv_logs.append({
+                "goal_kind": goal.part_kind,
+                "look": self._nbv_looks_used,
+                "view_name": best.get("name", ""),
+                "n_cands": len(cands),
+                "plan_s": round(plan_s, 3),
+                **info,
+            })
+
+            if info.get("status") == "updated" and hyps:
+                top_h = hyps[0]
+                w_margin = float(info.get("w_margin", 0.0))
+                iou_margin = float(info.get("iou_margin", 0.0))
+                if goal_looks == 1:
+                    if top_h.wrist_iou >= 0.42 and w_margin >= 0.20 and iou_margin >= 0.05:
+                        committed_hyp = top_h
+                        break
+                else:
+                    if top_h.wrist_iou >= 0.35 and w_margin >= 0.12:
+                        committed_hyp = top_h
+                        break
+
+        self._nbv_resolved_goals.add(id(goal))
+        # Never overwrite side-camera fixture/seat poses or any valid stereo/calibrated pose;
+        # commit only when no valid stereo pose existed and the margin gate passed.
+        if committed_hyp is not None and not NBV.has_valid_stereo_pose(pre_nbv_part):
+            self._nbv_commits += 1
+            best_est = committed_hyp.to_part_estimate()
+            self.tracker.reset_part()
+            self.tracker.update_part(best_est)
+            if hasattr(goal, "target_xy") and getattr(goal, "target_xy") is not None:
+                goal.target_xy = best_est.position[:2].copy()
+        elif pre_nbv_part is not None and goal_looks > 0:
+            self.tracker.reset_part()
+            self.tracker.update_part(pre_nbv_part)
+        LOG.info(
+            "NBV_SUMMARY goal=%s NBV_looks=%d NBV_commits=%d NBV_fallback_exceptions=%d",
+            goal.part_kind,
+            self._nbv_looks_used,
+            self._nbv_commits,
+            len(self._nbv_fallback_exceptions),
         )
 
     def _observe_target(
@@ -496,8 +794,10 @@ class EpisodeController:
             if cand is not None:
                 self.tracker.update_part(cand)
                 if self.tracker.part_count >= min_samples:
-                    return
+                    break
             yield self._emit_hold(grip, want_vision=True)
+        if os.environ.get("RC_WRIST_NBV", "0") == "1":
+            yield from self._nbv_resolve_target(goal, grip=grip)
 
     def _get_filtered_fixture(self) -> tuple[dict[str, np.ndarray], float, np.ndarray]:
         if self.scene is None:
@@ -777,17 +1077,19 @@ class EpisodeController:
         if goal.part_kind == "washer":
             geom = FASTENER_GEOM["washer_m33"]
             grasp_yaw = nearest_pi_yaw(fyaw, ref_yaw)
-            z_tip = max(float(pos[2]) - 0.5 * geom["thickness"], 0.0) + PAD_TIP_WASHER + 0.0015
+            z_tip = (max(float(pos[2]) - 0.5 * geom["thickness"], 0.0)
+                     + active_embodiment.get().gripper.pad_tip_washer + 0.0015)
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.82, 0.24, {"mode": "washer", "grasp_yaw": grasp_yaw}
 
         # Bolt (M30x60 or generic)
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m30x100"])
+        pad_tip = active_embodiment.get().gripper.pad_tip_bolt_m30
         mode = part.pose_hint
         if mode == "standing":
             # Standing on head, shank points straight up: grip upper shank above head
             grasp_yaw = nearest_pi_yaw(fyaw + math.pi / 2.0, ref_yaw)
-            z_tip = geom["head_height"] + 0.015 + PAD_TIP_BOLT_M30
+            z_tip = geom["head_height"] + 0.015 + pad_tip
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.65, 0.27, {"mode": "standing", "grasp_yaw": grasp_yaw}
 
@@ -804,7 +1106,7 @@ class EpisodeController:
                 grasp_yaw = math.atan2(float(dir_xy[1]), float(dir_xy[0]))
             else:
                 grasp_yaw = math.atan2(math.cos(fyaw), -math.sin(fyaw))
-            z_tip = max(float(pos[2]) - 0.010, 0.022) + PAD_TIP_BOLT_M30
+            z_tip = max(float(pos[2]) - 0.010, 0.022) + pad_tip
             grasp_pos = np.array([float(pos[0]), float(pos[1]), z_tip], dtype=np.float64)
             return grasp_pos, down_mat(grasp_yaw), 0.65, 0.27, {"mode": "leaning", "grasp_yaw": grasp_yaw}
 
@@ -819,7 +1121,7 @@ class EpisodeController:
         p_shank = pos.copy()
         if part.axis_directed:
             p_shank = pos + 0.003 * part.axis
-        z_tip = max(float(p_shank[2]) - 0.5 * geom["diameter"], 0.004) + PAD_TIP_BOLT_M30
+        z_tip = max(float(p_shank[2]) - 0.5 * geom["diameter"], 0.004) + pad_tip
         grasp_pos = np.array([float(p_shank[0]), float(p_shank[1]), z_tip], dtype=np.float64)
         return (
             grasp_pos,
@@ -830,8 +1132,9 @@ class EpisodeController:
         )
 
     def _execute_tray_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         max_attempts = 4
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(max_attempts):
@@ -921,13 +1224,13 @@ class EpisodeController:
             # 6. Lower gently into tray
             self.motion_phase = "contact"
             if goal.part_kind == "washer":
-                drop_z = TRAY_FLOOR_Z + 0.006 + PAD_TIP_WASHER
+                drop_z = TRAY_FLOOR_Z + 0.006 + gripper.pad_tip_washer
             elif mode == "standing":
-                drop_z = TRAY_FLOOR_Z + 0.036 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.036 + gripper.pad_tip_bolt_m30
             elif mode == "leaning":
-                drop_z = TRAY_FLOOR_Z + 0.032 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.032 + gripper.pad_tip_bolt_m30
             else:
-                drop_z = TRAY_FLOOR_Z + 0.018 + PAD_TIP_BOLT_M30
+                drop_z = TRAY_FLOOR_Z + 0.018 + gripper.pad_tip_bolt_m30
 
             lower_pos = np.array([float(tray_xyz[0]), float(tray_xyz[1]), drop_z], dtype=np.float64)
             yield from self._move_cartesian(
@@ -955,18 +1258,97 @@ class EpisodeController:
 
     # ------------------------------------------------------------------ Skill 2: M16 bolt -> bore_m16
 
-    def _unlean_bolt(self, part: PartEstimate, fyaw: float) -> Iterator[StepCommand]:
-        """Grasp a leaning M16 bolt off the fixture -y face and lay it flat on clear table."""
+    def _standing_bolt_tip_path(
+        self, part: PartEstimate, geom: dict[str, float]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        scene = self.scene
+        if scene is None or scene.fixture_confidence < 0.60:
+            return None
+        gripper = active_embodiment.get().gripper
+        xy = part.position[:2]
+        other_parts = [p for p in scene.parts if float(np.linalg.norm(p.position[:2] - xy)) > 0.012]
+        head_radius = geom["across_flats"] / math.sqrt(3.0)
+        approach, sweep = 0.055, 0.035
+        fall = geom["length"] + geom["head_height"]
+        tip_z = float(part.position[2]) - geom["tip_x"] - 0.016 + gripper.pad_tip_closed
+        directions = []
+        for yaw in np.arange(8) * (math.pi / 4.0):
+            direction = np.array([math.cos(yaw), math.sin(yaw)])
+            landing_center = np.r_[xy + (0.5 * fall + sweep) * direction, geom["lying_radius"]]
+            if not in_reachable_table(landing_center):
+                continue
+            corridor = xy + np.linspace(-approach, fall, 12)[:, None] * direction
+            clearance = min(scene.fixture_distance(point) - 0.06 for point in corridor)
+            for other in other_parts:
+                g = FASTENER_GEOM.get(other.raw_kind, {})
+                radius = max(
+                    0.020,
+                    0.5 * (g.get("length", 0.0) + g.get("head_height", 0.0)),
+                    g.get("across_flats", 0.0) / math.sqrt(3.0),
+                    0.5 * g.get("outer_diameter", 0.0),
+                )
+                along = float(np.clip((other.position[:2] - xy) @ direction, -approach, fall))
+                separation = float(np.linalg.norm(other.position[:2] - xy - along * direction))
+                clearance = min(clearance, separation - radius - head_radius - 0.006)
+            if clearance > 0.0:
+                directions.append((clearance, float(yaw), direction))
+
+        ref_yaw = self._cur_ee_yaw()
+        for _, yaw, direction in sorted(directions, key=lambda d: -d[0]):
+            rot = down_mat(nearest_pi_yaw(yaw, ref_yaw))
+            pre = np.r_[xy - approach * direction, tip_z]
+            end = np.r_[xy + sweep * direction, tip_z]
+            high = pre.copy()
+            high[2] = 0.28
+            q = self.q_target
+            for pos in (high, pre, 0.5 * (pre + end), end):
+                solved = self.ik.solve(pos, rot, q)
+                if not solved.converged or solved.clearance_pen != 0.0 or not safety_configuration_ok(solved.q):
+                    break
+                q = solved.q
+            else:
+                return high, pre, end, rot
+        return None
+
+    def _tip_standing_bolt(self, part: PartEstimate, geom: dict[str, float]) -> Iterator[StepCommand]:
+        """Tip the shank from above before using the flat-bolt grasp."""
+        path = self._standing_bolt_tip_path(part, geom)
+        if path is None:
+            return False
+        high, pre, end, rot = path
+        yield from self._ensure_safe_height(0.28, 0.0)
+        yield from self._bolt_transit_motion(
+            self._move_cartesian(high, rot, 0.0, pos_speed=0.026, settle=2),
+        )
+        self.motion_phase = "contact"
+        yield from self._move_cartesian(pre, rot, 0.0, pos_speed=0.012, settle=2)
+        yield from self._move_cartesian(end, rot, 0.0, pos_speed=0.008, settle=2)
+        self.motion_phase = "transit"
+        retreat = end.copy()
+        retreat[2] = high[2]
+        yield from self._move_cartesian(retreat, rot, 0.55, pos_speed=0.020, settle=3, want_vision=True)
+        return True
+
+    def _unlean_bolt(
+        self, part: PartEstimate, fyaw: float, *, outward_xy: list[float] | None = None,
+    ) -> Iterator[StepCommand]:
+        """Grasp a bolt off the fixture face and lay it flat on clear table."""
         pos = part.position
         axis = part.axis.copy()
         # Ensure axis points down & away from fixture wall (toward head)
         w_out = np.array([math.sin(fyaw), -math.cos(fyaw), 0.0], dtype=np.float64)
+        if outward_xy is not None:
+            w_out = np.array([*outward_xy, 0.0], dtype=np.float64)
         if float(axis[2]) > 0.0:
             axis = -axis
         if float(np.linalg.norm(axis)) < 1e-6:
             axis = normalize(np.array([0.5 * w_out[0], 0.5 * w_out[1], -0.866], dtype=np.float64))
         else:
             axis = normalize(axis)
+        if outward_xy is None and os.environ.get("RC_WRIST_NBV", "0") == "1":
+            ax_h = np.array([float(axis[0]), float(axis[1]), 0.0], dtype=np.float64)
+            if float(np.linalg.norm(ax_h)) > 0.15:
+                w_out = normalize(ax_h)
 
         p_grasp = pos - 0.002 * axis
         x_site = axis  # +X along head (down-out) => wrist camera (-X) points UP-in, clear of table
@@ -1038,7 +1420,7 @@ class EpisodeController:
         d_along = 0.004
         p_grasp = pos + d_along * ax_xy
         rot_grasp = site_rot_from_zx(np.array([0.0, 0.0, -1.0]), -ax_xy)
-        z_grasp = max(0.002, float(pos[2]) - 0.008) + PAD_TIP_BOLT_M16
+        z_grasp = max(0.002, float(pos[2]) - 0.008) + active_embodiment.get().gripper.pad_tip_bolt_m16
         grasp_pos = np.array([float(p_grasp[0]), float(p_grasp[1]), z_grasp], dtype=np.float64)
         hover_z = max(0.27, z_grasp + 0.12)
         return grasp_pos, rot_grasp, 0.50, hover_z, {"d_along": d_along, "axis_xy": ax_xy}
@@ -1123,9 +1505,10 @@ class EpisodeController:
                 return
 
     def _execute_bolt_hole_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         geom = FASTENER_GEOM.get(goal.part_model, FASTENER_GEOM["bolt_m16x50"])
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["bore_m16"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):
@@ -1142,9 +1525,26 @@ class EpisodeController:
                 return
             seats, fyaw, _ = self._get_filtered_fixture()
 
+            if (
+                os.environ.get("RC_UPRIGHT_GRASP", "1") == "1"
+                and _standing_bolt_for_tip(part, goal.part_model)
+                and (yield from self._tip_standing_bolt(part, geom))
+            ):
+                self.tracker.reset_part()
+                yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
+                part = self.tracker.filtered_part()
+                if part is None:
+                    continue
+                seats, fyaw, _ = self._get_filtered_fixture()
+
             # 1. If leaning or standing, lay bolt flat on clear table first, then re-observe
             if part.pose_hint in ("leaning", "standing"):
-                if (yield from self._unlean_bolt(part, fyaw)) is False:
+                outward_xy = None
+                if part.pose_hint == "leaning" and os.environ.get("RC_TARGET_FIX", "1") == "1":
+                    outward_xy = part.extra.get("lean_face_normal")
+                if outward_xy is not None:
+                    self.lean_face_activations.add(goal.goal_id)
+                if (yield from self._unlean_bolt(part, fyaw, outward_xy=outward_xy)) is False:
                     continue
                 self.tracker.reset_part()
                 yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
@@ -1188,11 +1588,11 @@ class EpisodeController:
                     continue
 
             # 4. Compute exact insertion pose using pure proprio + known M16 bolt geometry
-            seats, fyaw, _ = self._get_filtered_fixture()
+            seats, fyaw, fixture_xy = self._get_filtered_fixture()
             seat_xyz = seats[goal.seat_id]
             top_z = float(seat_geom["top_z"])
             # Bolt shank center on table is ~0.0103 m above table; ee_at_grasp[2] gives exact z_s
-            z_s_held = float(np.clip(ee_at_grasp[2] - 0.0103, 0.120, 0.138))
+            z_s_held = float(np.clip(ee_at_grasp[2] - 0.0103, *gripper.held_bolt_offset_z))
             p_s_b = np.array([d_along, 0.0, z_s_held], dtype=np.float64)
 
             # Insertion orientation: bolt +axis (-x_site) -> [0, 0, +1] (so x_site = [0, 0, -1]),
@@ -1210,9 +1610,9 @@ class EpisodeController:
 
             # Keep lowest pad edge >= top_z + 2 mm
             pad_z_drop = (
-                abs(float(rot_insert[2, 0])) * PAD_HALF_WIDTH_X
-                + abs(float(rot_insert[2, 1])) * 0.012
-                + max(0.0, -float(rot_insert[2, 2])) * PAD_TIP_BOLT_M16
+                abs(float(rot_insert[2, 0])) * gripper.pad_half_width_x
+                + abs(float(rot_insert[2, 1])) * gripper.insertion_pad_half_y
+                + max(0.0, -float(rot_insert[2, 2])) * gripper.pad_tip_bolt_m16
             )
             min_site_z = top_z + 0.002 + pad_z_drop
 
@@ -1232,22 +1632,10 @@ class EpisodeController:
                 dtype=np.float64,
             )
 
-            # Solve wrist-up IK backwards from s_ins -> s_pre -> s_transit to stay on ONE wrist-up branch
-            q_ins_ref = self.ik.solve(s_ins, rot_insert, self.q_target, wrist_up=True).q
-            q_pre_ref = self.ik.solve(s_pre, rot_insert, q_ins_ref, wrist_up=True).q
-            s_transit = np.array([s_pre[0], s_pre[1], 0.275], dtype=np.float64)
-            q_transit = self.ik.solve(s_transit, rot_insert, q_pre_ref, wrist_up=True).q
-
-            # Safe elevated midpoint if flipping wrist_2 sign across 0
-            q_cur = self.q_target.copy()
-            if q_cur[4] * q_transit[4] < 0.0:
-                q_mid = 0.5 * (q_cur + q_transit)
-                q_mid[1] = min(float(q_mid[1]), -1.55)
-                q_mid[2] = min(float(q_mid[2]), 1.75)
-                yield from self._move_joint(q_mid, 0.0, settle=0)
-
             self.motion_phase = "transit"
-            yield from self._bolt_transit_motion(self._move_joint(q_transit, 0.0, settle=2))
+            s_transit = yield from self._execute_bolt_transfer(
+                goal.part_model, goal.seat_id, fixture_xy, fyaw, s_pre, s_ins, rot_insert, p_s_b, phase_guard=True,
+            )
             self.motion_phase = "contact"
             yield from self._move_cartesian(s_pre, rot_insert, 0.0, pos_speed=0.016, settle=3, wrist_up=True)
 
@@ -1304,7 +1692,7 @@ class EpisodeController:
                 best_dir = d
 
         rot_push = site_rot_from_zx(np.array([0.0, 0.0, -1.0]), best_dir)
-        z_site = 0.036 + PAD_TIP_CLOSED
+        z_site = 0.036 + active_embodiment.get().gripper.pad_tip_closed
         p_start = np.array([pos[0] - 0.048 * best_dir[0], pos[1] - 0.048 * best_dir[1], z_site], dtype=np.float64)
         p_end = np.array([pos[0] + 0.038 * best_dir[0], pos[1] + 0.038 * best_dir[1], z_site], dtype=np.float64)
         p_hover = np.array([p_start[0], p_start[1], 0.25], dtype=np.float64)
@@ -1336,7 +1724,7 @@ class EpisodeController:
         rot_grasp = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), y_site)
 
         # Grip upper 11 mm of 25.6 mm nut so fingertips stay > top_z (0.075) when nut bottom hits floor_z (0.062)
-        z_grasp = 0.0145 + PAD_TIP_NUT_FLAT
+        z_grasp = 0.0145 + active_embodiment.get().gripper.pad_tip_nut_flat
         grasp_pos = np.array([float(pos[0]), float(pos[1]), z_grasp], dtype=np.float64)
         return grasp_pos, rot_grasp, 0.78, 0.25, {"grasp_y_yaw": grasp_y_yaw}
 
@@ -1417,8 +1805,9 @@ class EpisodeController:
                 return
 
     def _execute_nut_pocket_goal(self, goal: GoalSpec) -> Iterator[StepCommand]:
+        gripper = active_embodiment.get().gripper
         seat_geom = SEAT_LOCAL_GEOM.get(goal.seat_id, SEAT_LOCAL_GEOM["hex_m30"])
-        min_grip = _min_grip_for_part(goal.part_model)
+        min_grip = self._min_grip_for_part(goal.part_model)
         self.motion_phase = "transit"
 
         for attempt in range(3):
@@ -1476,9 +1865,9 @@ class EpisodeController:
             rot_place = site_rot_from_zy(np.array([0.0, 0.0, -1.0]), y_site)
 
             # Fingertips stay 1.5 mm above top_z (0.075), placing nut bottom ~0.0 mm above floor_z (0.062)
-            s_place_z = top_z + 0.0015 + PAD_TIP_NUT_FLAT
+            s_place_z = top_z + 0.0015 + gripper.pad_tip_nut_flat
             s_place = np.array([float(seat_xyz[0]), float(seat_xyz[1]), s_place_z], dtype=np.float64)
-            s_pre = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.045 + PAD_TIP_NUT_FLAT])
+            s_pre = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.045 + gripper.pad_tip_nut_flat])
             s_transit = np.array([float(seat_xyz[0]), float(seat_xyz[1]), 0.295], dtype=np.float64)
 
             # Use smooth Cartesian transit while holding the nut so arm never flips IK branches mid-carry
@@ -1495,12 +1884,14 @@ class EpisodeController:
             # 6. Release, lift slightly, then perform a gentle blunt-finger top-seat press
             #    (settles any nut perched 2-6 mm high on the 4 mm hex pocket lead-in chamfer)
             yield from self._grip_hold(0.80, steps=10, early_stop=True)
-            s_clear_top = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.042 + PAD_TIP_CLOSED])
+            s_clear_top = np.array([float(seat_xyz[0]), float(seat_xyz[1]), top_z + 0.042 + gripper.pad_tip_closed])
             yield from self._move_cartesian(s_clear_top, rot_place, 0.80, pos_speed=0.024, settle=1)
             yield from self._grip_hold(0.0, steps=10, early_stop=True)
             # Seated M30 nut top face is floor_z (0.062) + thickness (0.0256) = 0.0876 m.
             # Pressing closed fingertip to 0.0885 m settles perched nuts without jamming seated ones.
-            s_tap = np.array([float(seat_xyz[0]), float(seat_xyz[1]), float(seat_geom["floor_z"]) + 0.0265 + PAD_TIP_CLOSED])
+            s_tap = np.array([
+                float(seat_xyz[0]), float(seat_xyz[1]), float(seat_geom["floor_z"]) + 0.0265 + gripper.pad_tip_closed,
+            ])
             self.motion_phase = "contact"
             yield from self._move_cartesian(
                 s_tap, rot_place, 0.0, pos_speed=0.010, max_step=0.030, settle=2

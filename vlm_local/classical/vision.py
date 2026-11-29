@@ -2019,6 +2019,50 @@ def _cad_refine_candidate_3d(
     }
 
 
+def _refine_wall_lean(
+    standing: dict[str, Any],
+    fixture: np.ndarray,
+    view_obs: list,
+    color_family: str,
+) -> dict[str, Any]:
+    part = KIT_PARTS[standing["kind"]]
+    yaw = float(fixture[2])
+    c, s = math.cos(yaw), math.sin(yaw)
+    local_to_world = np.array([[c, -s], [s, c]])
+    relative = standing["position"][:2] - fixture[:2]
+    bounds = ((FIXTURE_XM, FIXTURE_X1), (FIXTURE_Y0, FIXTURE_Y1))
+    best = standing
+    threshold = standing["iou"] + 0.05
+    best_score = standing["iou"]
+    for dim, (lo, hi) in enumerate(bounds):
+        span_lo, span_hi = bounds[1 - dim]
+        for sign, depth in ((-1, -lo), (1, hi)):
+            outward = sign * local_to_world[:, dim]
+            tangent = np.array([-outward[1], outward[0]])
+            clearance = float(relative @ outward) - depth
+            u = float(relative @ tangent)
+            orientation = sign if dim == 0 else -sign
+            u_min, u_max = sorted((orientation * span_lo, orientation * span_hi))
+            if not (0.0 <= clearance <= 0.05 and u_min <= u <= u_max):
+                continue
+            origin = fixture[:2] + (depth + FIXTURE_Y0) * outward
+            face = np.array([*origin, math.atan2(tangent[1], tangent[0])])
+            for offset in np.linspace(-0.025, 0.025, 21):
+                along = float(np.clip(u + offset, u_min + 0.01, u_max - 0.01))
+                for degrees_over in range(1, 14):
+                    pitch = math.radians(part.tip_over_deg + degrees_over)
+                    pos, rot, axis = _part_pose_world(part, "leaning", 0.0, 0.0, 0.0, face, along, pitch)
+                    score = _score_part_hypothesis(part, "leaning", pos, rot, view_obs, color_family)
+                    if score >= threshold and score > best_score:
+                        best_score = score
+                        best = {
+                            **standing, "pose": "leaning", "position": pos, "axis": axis,
+                            "yaw": math.atan2(float(axis[1]), float(axis[0])), "iou": score,
+                            "lean_face_normal": outward.tolist(),
+                        }
+    return best
+
+
 def _fit_candidate_3d(
     init_xyz: np.ndarray,
     color_family: str,
@@ -2030,6 +2074,7 @@ def _fit_candidate_3d(
     allow_leaning: bool = False,
     *,
     part_id: str | None = None,
+    refine_wall_pose: bool = False,
 ) -> dict[str, Any] | None:
     """Fit best (kit_part, pose_type, pos, axis, yaw, iou_score) across visible views."""
     view_obs = []
@@ -2234,6 +2279,9 @@ def _fit_candidate_3d(
                     "iou": float(sc_l), "total_score": float(tot),
                 }
 
+    if (refine_wall_pose and has_stereo and best_res is not None
+            and best_res["shape"] == "bolt" and best_res["pose"] == "standing"):
+        return _refine_wall_lean(best_res, fixture_xyyaw, view_obs, color_family)
     return best_res
 
 
@@ -2585,7 +2633,27 @@ def _assign_roles(
 # Public Entry Point: estimate_scene(obs: dict) -> dict
 # ==============================================================================
 
-def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = None) -> dict[str, Any]:
+_OPTIMIZATION_WARNINGS: set[str] = set()
+
+
+def _with_optimization(flag: str, operation, default):
+    try:
+        return operation()
+    except Exception as exc:  # noqa: BLE001
+        if flag not in _OPTIMIZATION_WARNINGS:
+            _OPTIMIZATION_WARNINGS.add(flag)
+            import logging
+
+            logging.getLogger(__name__).warning("%s failed; using default vision path: %s", flag, exc)
+        return default
+
+
+def estimate_scene(
+    obs: dict[str, Any],
+    *,
+    stereo_anchor_cache: dict | None = None,
+    use_part_det: bool = True,
+) -> dict[str, Any]:
     """Estimate 3D poses of tabletop parts and fixture seats from a wire observation.
 
     Parameters
@@ -2610,6 +2678,7 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
     """
     cad_preload_seconds = 0.0
     hover_fix = os.environ.get("RC_HOVER_FIX") == "1"
+    refine_wall_pose = os.environ.get("RC_TARGET_FIX", "1") == "1"
     if os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
         cad_preload_seconds = _warm_cad_pose_cache()
     raw_images = obs.get("images") or {}
@@ -2896,6 +2965,7 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
             view_ctxs,
             fixture_xyyaw,
             allow_leaning=allow_lean,
+            refine_wall_pose=refine_wall_pose,
         )
         if fit is None:
             continue
@@ -2981,12 +3051,16 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         )
         triangulation_residual = float(epi) if len(blobs_map) >= 2 else None
         support = {"blob_pixel_areas": {name: blob.area for name, blob in blobs_map.items()}} if hover_fix else {}
+        if fit["pose"] == "leaning" and "lean_face_normal" in fit:
+            support["lean_face_normal"] = fit["lean_face_normal"]
 
         # Deduplicate against already added parts (within 22mm)
         dup = False
         for prev in parts_out:
             if np.linalg.norm(pos_np[:2] - np.asarray(prev["position"][:2], float)) < 0.022:
                 if conf > prev["confidence"]:
+                    if refine_wall_pose:
+                        prev.pop("lean_face_normal", None)
                     prev.update({
                         "kind": fit["kind"], "shape": fit["shape"], "color": ref_blob.sub_color,
                         "pose": fit["pose"], "position": pos_np.tolist(),
@@ -3056,11 +3130,32 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         for prev in parts_out:
             if np.linalg.norm(lp_pos[:2] - np.asarray(prev["position"][:2], float)) < 0.045:
                 if prev["occluded"] or prev["pose"] != "leaning":
+                    if refine_wall_pose:
+                        prev.pop("lean_face_normal", None)
                     prev.update(lp)
                 replaced = True
                 break
         if not replaced:
             parts_out.append(lp)
+
+    # 8b. Learned part identity/size relabeling hook.
+    #     Relabels existing classical detections only; preserves all calibrated stereo 3D
+    #     part positions and fixture/seat poses, wrapped in _with_optimization fallback.
+    part_det_stats: dict[str, Any] | None = None
+    if use_part_det and os.environ.get("RC_PART_DET", "1") == "1":
+        def _run_part_det() -> dict[str, Any]:
+            from .part_det import apply_part_detector
+
+            return apply_part_detector(
+                parts_out,
+                stereo_images,
+                cams,
+                blobs_per_view,
+                step=obs.get("step"),
+                episode_id=obs.get("episode_id"),
+            )
+
+        part_det_stats = _with_optimization("RC_PART_DET", _run_part_det, None)
 
     # 9. Match target role by instruction + geometry/color/shape + goal presence
     _assign_roles(parts_out, seats, instruction, img_goal if use_goal else None, goal_cam)
@@ -3085,6 +3180,8 @@ def estimate_scene(obs: dict[str, Any], *, stereo_anchor_cache: dict | None = No
         # onto the same pixels the model sees.
         "cameras": camera_output,
     }
+    if part_det_stats is not None:
+        result["part_det_stats"] = part_det_stats
     if os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
         result["cad_diagnostics"] = {
             "times_s": cad_refinement_times,

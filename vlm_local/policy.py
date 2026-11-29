@@ -220,6 +220,7 @@ class VLMPolicy:
         self.act_times: list[float] = []
         self.vision_calls = 0
         self.vision_errors = 0
+        self.part_det_model_calls = 0
         self.plan_info: dict[str, Any] = {}
         self.planner_calls: list[dict] = []
         self.substep_speed_guard_activations = 0
@@ -340,12 +341,12 @@ class VLMPolicy:
             self._ep = ep
             self.reset_stats()
             self._stereo_cache.clear()
-            scene = self._estimate(obs)
+            scene = self._estimate(obs, for_planner=True)
             goals = self._plan(obs, scene)
             self._ctrl = VLMEpisodeController(obs, goals)
             self._joint_servo = None
         elif self._ctrl.want_vision or self._ctrl.scene is None:
-            scene = self._estimate(obs)
+            scene = self._estimate(obs, for_planner=False)
         q_ref = self._ctrl.q_target.copy()
         proprio = obs.get("proprio") if isinstance(obs.get("proprio"), dict) else {}
         q_measured = np.asarray(proprio.get("joint_pos", q_ref), dtype=np.float64).reshape(-1)
@@ -372,7 +373,7 @@ class VLMPolicy:
     def _speed_guard_scaled(self) -> None:
         self.substep_speed_guard_activations += 1
 
-    def _estimate(self, obs):
+    def _estimate(self, obs, *, for_planner: bool = True):
         self.vision_calls += 1
         try:
             oracle_scene = obs.pop("_oracle_scene", None)
@@ -380,9 +381,15 @@ class VLMPolicy:
                 return normalize_scene(oracle_scene)
             if self._part_identity is not None:
                 return normalize_scene(self._part_identity.estimate_scene(obs))
+            kw: dict[str, Any] = {}
             if V.stereo_fix_enabled():
-                return normalize_scene(V.estimate_scene(obs, stereo_anchor_cache=self._stereo_cache))
-            return normalize_scene(V.estimate_scene(obs))
+                kw["stereo_anchor_cache"] = self._stereo_cache
+            if not for_planner:
+                kw["use_part_det"] = False
+            raw_scene = V.estimate_scene(obs, **kw)
+            if isinstance(raw_scene, dict) and isinstance(raw_scene.get("part_det_stats"), dict):
+                self.part_det_model_calls = int(raw_scene["part_det_stats"].get("model_calls", 0))
+            return normalize_scene(raw_scene)
         except Exception:  # noqa: BLE001
             self.vision_errors += 1
             return None

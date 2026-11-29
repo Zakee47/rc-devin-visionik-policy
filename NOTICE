@@ -6,7 +6,12 @@ Third-party code
 ----------------
 * rc_sdk/ and scripts/ (selftest.py, make_example_weights.py, sample_obs/): copied unchanged from the Reality Check
   contest starter (`starter/` of the participant bundle). They are not used by the judged image, which ships its own rc_sdk.
-* vlm_local/ and serve.py: written for this project (no vendored third-party source).
+* vlm_local/ and serve.py: written for this project, except `vlm_local/classical/twin_model.py`, which vendors
+  pure-Python kinematic robot/fixture spec helpers derived from the public Reality Check contestant pack
+  (`engine/rc_engine/embodiment.py` and `engine/rc_engine/tasks/fixture.py`), as permitted by `docs/api.md`
+  ("Robot model notes for your own IK"). Public UR12e, Robotiq 2F-140, wrist mount, fixture, and fastener
+  meshes are loaded at runtime from `/weights/twin_assets/` (not stored in git) with their upstream BSD-3-Clause
+  LICENSE files preserved.
 
 The model weights are NOT in this repository. They are in the Hugging Face repo w3joe/rc-qwen-visionik-policy, which holds
 Qwen3-VL-8B-Instruct (Qwen Team, Alibaba Cloud; Apache License 2.0), unmodified; see that repo's LICENSE, NOTICE.md and qwen3_vl_8b/LICENSE.
