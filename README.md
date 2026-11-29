@@ -83,3 +83,6 @@ The washer lift release lowers the calibrated small-washer rim pickup by 0.65 mm
 
 
 The washer lift and NBV release enables `RC_WRIST_NBV` by default. It pins weights revision `c110a880247a4095d98356c9c096809b56ba2c3c` and loads the twin assets from `/weights/twin_assets`.
+
+
+The combined release defaults `RC_WASHER_BOLT` and `RC_WRIST_NBV` on. Factory revision: `a23ac3a64993b311939ba995a6acb79c06069334`; weights revision: `c110a880247a4095d98356c9c096809b56ba2c3c`.

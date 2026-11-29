@@ -34,7 +34,7 @@ from .classical.kinematics import (
 from .classical.planner import _with_optimization
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
-from .plan import HardcodedPlanner, Plan, PlanContext, validate_and_ground
+from .plan import HardcodedPlanner, Plan, PlanContext, plan_washer_bolt, validate_and_ground, washer_bolt_relation
 from .washer_size import resolve_washer_size, retain_washer_tracks, washer_size_enabled
 
 TRACKING_ERROR_LIMIT_RAD = 0.03
@@ -392,7 +392,8 @@ class VLMPolicy:
             if isinstance(raw_scene, dict) and isinstance(raw_scene.get("part_det_stats"), dict):
                 self.part_det_model_calls = int(raw_scene["part_det_stats"].get("model_calls", 0))
             scene = normalize_scene(raw_scene)
-            if washer_size_enabled(str(obs.get("instruction") or "")):
+            instruction = str(obs.get("instruction") or "")
+            if washer_size_enabled(instruction) or washer_bolt_relation(instruction) is not None:
                 if for_planner:
                     self._washer_tracks = [p for p in scene.parts if "washer_table_od_m" in p.extra]
                 else:
@@ -412,7 +413,8 @@ class VLMPolicy:
         err = None
         try:
             recognized = False
-            if self.rule_first:
+            plan = plan_washer_bolt(ctx)
+            if plan is None and self.rule_first:
                 rule_plan = resolve_washer_size(self.fallback.plan(ctx), ctx)
                 recognized = self.fallback.recognizes(ctx.obs)
                 if recognized and self.fallback.is_grounded(rule_plan, ctx):
@@ -425,7 +427,9 @@ class VLMPolicy:
                 problems: list[str] = []
             else:
                 goals, problems = validate_and_ground(plan, ctx)
-                if self.rule_first:
+                if plan.source == "washer-bolt":
+                    problems = [*plan.problems, *problems]
+                elif self.rule_first:
                     problems = [*plan.problems, *problems]
                     if recognized and len(goals) < len(rule_plan.steps):
                         problems.append("Qwen omitted a requested step")
@@ -434,7 +438,8 @@ class VLMPolicy:
         except Exception as e:  # noqa: BLE001
             err, problems = f"{type(e).__name__}: {str(e)[:160]}", [f"planner error"]
         used_fallback = False
-        if not goals and self.use_fallback and not isinstance(self.planner, HardcodedPlanner):
+        if (not goals and (plan is None or plan.source != "washer-bolt") and self.use_fallback
+                and not isinstance(self.planner, HardcodedPlanner)):
             fb = rule_plan if rule_plan is not None else resolve_washer_size(self.fallback.plan(ctx), ctx)
             goals, used_fallback = list(fb.legacy_goals), True  # type: ignore[attr-defined]
         self.plan_info = {

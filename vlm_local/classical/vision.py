@@ -29,9 +29,11 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from ..plan import washer_bolt_relation
 from ..washer_size import washer_size_enabled
 from . import v13_cell as V13  # v13 port
 from .kinematics import active_embodiment
+from .washer_grasp import WASHER_GEOMETRY
 from .cad_pose import (
     load_cad_mesh,
     rotate_about_table,
@@ -164,6 +166,10 @@ KIT_PARTS: dict[str, KitPart] = {
     "nut_m30": KitPart("nut_m30", "nut", across_flats=0.046, thickness=0.0256, hole=0.030),
     "nut_m36": KitPart("nut_m36", "nut", across_flats=0.055, thickness=0.0310, hole=0.036),
     "washer_m33": KitPart("washer_m33", "washer", thickness=0.005, hole=0.034, outer_diameter=0.060),
+}
+_SMALL_WASHERS = {
+    model: KitPart(model, "washer", thickness=thickness, hole=hole, outer_diameter=od)
+    for model, (od, hole, thickness) in WASHER_GEOMETRY.items() if model not in KIT_PARTS
 }
 
 
@@ -1427,7 +1433,7 @@ def _build_part_primitives(part: KitPart) -> dict[str, Any]:
 
 
 _PART_PRIMS_CACHE: dict[str, dict[str, Any]] = {
-    pid: _build_part_primitives(p) for pid, p in KIT_PARTS.items()
+    pid: _build_part_primitives(p) for pid, p in {**KIT_PARTS, **_SMALL_WASHERS}.items()
 }
 _PART_PRIM_VERTS_CACHE = {
     pid: np.concatenate(prims["solids"], axis=0)
@@ -2076,6 +2082,7 @@ def _fit_candidate_3d(
     *,
     part_id: str | None = None,
     refine_wall_pose: bool = False,
+    small_washers: bool = False,
 ) -> dict[str, Any] | None:
     """Fit best (kit_part, pose_type, pos, axis, yaw, iou_score) across visible views."""
     view_obs = []
@@ -2145,6 +2152,8 @@ def _fit_candidate_3d(
         if allow_leaning:
             hypotheses.extend([("bolt_m16x50", "leaning"), ("bolt_m24x70", "leaning"), ("bolt_m30x100", "leaning")])  # v13 port
 
+    if small_washers:
+        hypotheses.extend((model, "lying") for model in _SMALL_WASHERS)
     if part_id is not None:
         hypotheses = [(label, pose) for label, pose in hypotheses if label == part_id]
     has_stereo = len(blobs_by_view) >= 2
@@ -2175,7 +2184,7 @@ def _fit_candidate_3d(
         if ptype == "leaning":
             leaning_hyps.append((pid, ptype))
             continue
-        part = KIT_PARTS[pid]
+        part = KIT_PARTS[pid] if pid in KIT_PARTS else _SMALL_WASHERS[pid]
         z_exp = part.lying_z if ptype == "lying" else (part.standing_z if ptype == "standing" else 0.5 * part.across_flats)
         if has_stereo and abs(z_exp - float(init_xyz[2])) > 0.028:
             continue
@@ -2209,7 +2218,7 @@ def _fit_candidate_3d(
     best_total = -1e9
 
     for _c_sc, pid, ptype, x_cur, y_cur, y_init in coarse_ranked[:4]:
-        part = KIT_PARTS[pid]
+        part = KIT_PARTS[pid] if pid in KIT_PARTS else _SMALL_WASHERS[pid]
         rx, ry, ryaw = x_cur, y_cur, y_init
         pos0, R0, _ = _part_pose_world(part, ptype, rx, ry, ryaw)
         best_h_sc = _score_part_hypothesis(part, ptype, pos0, R0, view_obs, color_family)
@@ -2690,6 +2699,7 @@ def estimate_scene(
     img_goal = _decode_image(obs.get("goal"))
     proprio = obs.get("proprio") or {}
     instruction = str(obs.get("instruction") or "")
+    washer_bolt = washer_bolt_relation(instruction) is not None
 
     # 1. Analytical robot capsules for self-occlusion masking
     capsules = _ur12e_capsules(proprio)
@@ -2967,10 +2977,11 @@ def estimate_scene(
             fixture_xyyaw,
             allow_leaning=allow_lean,
             refine_wall_pose=refine_wall_pose,
+            small_washers=washer_bolt,
         )
         if fit is None:
             continue
-        if os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
+        if fit["kind"] not in _SMALL_WASHERS and os.environ.get("RC_FIX_CAD_POSE", "0") == "1":
             fit = _cad_refine_candidate_3d(
                 fit,
                 init_xyz,
@@ -3156,12 +3167,12 @@ def estimate_scene(
                 blobs_per_view,
                 step=obs.get("step"),
                 episode_id=obs.get("episode_id"),
-                washer_size=washer_size,
-                washer_refine=washer_size and bool(re.search(
+                washer_size=washer_size or washer_bolt,
+                washer_refine=washer_bolt or (washer_size and bool(re.search(
                     r"\b(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))"
                     r"(?:[ -]+washer\b| of (?:the )?(?:(?:both|two|three|\d+) )?washers\b)"
                     r"|\bwasher (?:that is|which is|that's) (?:the )?"
-                    r"(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))\b", text)),
+                    r"(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))\b", text))),
                 wrist_image=img_wrist,
                 ensure_wrist_blobs=_ensure_wrist_segmented,
             )

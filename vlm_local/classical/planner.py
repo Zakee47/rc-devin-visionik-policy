@@ -1075,11 +1075,13 @@ class EpisodeController:
         seats: dict[str, np.ndarray],
         fyaw: float,
         ref_yaw: float,
+        *,
+        sized_washer: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, float, float, dict[str, Any]]:
         pos = part.position
         if goal.part_kind == "washer":
             grasp = (washer_grasp(part.raw_kind)
-                     if goal.seat_id == "tray" and not getattr(goal, "relation", None) else None)
+                     if sized_washer or (goal.seat_id == "tray" and not getattr(goal, "relation", None)) else None)
             geom = FASTENER_GEOM["washer_m33"]
             grasp_yaw = nearest_pi_yaw(fyaw, ref_yaw)
             z_tip = (grasp.reach + grasp.clearance if grasp is not None else
