@@ -20,8 +20,8 @@ from typing import Any, Protocol
 
 import numpy as np
 
-from .classical.scene_interface import (SEAT_LOCAL_GEOM, GoalSpec, PartEstimate, SceneEstimate, parse_task_goals,
-                                        select_target_part)
+from .classical.scene_interface import (SEAT_LOCAL_GEOM, GoalSpec, PartEstimate, SceneEstimate, matches_seat_size,
+                                        parse_task_goals, select_target_part)
 
 SEAT_IDS = tuple(SEAT_LOCAL_GEOM)  # tray, bore_m24, bore_m16, bore_m30, hex_m30, hex_m36, hex_m24
 KIND_OF = {"bolt": "bolt", "nut": "nut", "washer": "washer"}
@@ -171,6 +171,9 @@ def validate_and_ground(plan: Plan, ctx: PlanContext) -> tuple[list[PlannedGoal]
                         target_xy=part.position[:2].copy(),
                         colour_hint=str(part.extra.get("color") or part.extra.get("colour") or "") or None)
         if dest in SEAT_LOCAL_GEOM:
+            if not matches_seat_size(model, dest):
+                problems.append(f"step {i}: {model} does not match {dest}")
+                continue
             g.seat_id = dest
         elif dest.startswith("on:") or dest.startswith("next_to:"):
             rel, _, ref = dest.partition(":")

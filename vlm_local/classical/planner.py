@@ -10,6 +10,7 @@ Pure public-observation controller:
 """
 from __future__ import annotations
 
+import logging
 import math
 import os
 from dataclasses import replace
@@ -68,6 +69,7 @@ WRIST_REFINE_ENABLED = os.environ.get("RC_FIX_WRIST_REFINE", "0") == "1"
 WRIST_HOVER_HEIGHT_M = 0.100
 HIGH_TRANSIT_Z = 0.24
 TRAY_FAST_CARRY_MIN_Z = 0.25
+LOG = logging.getLogger(__name__)
 
 
 def _fast_path_enabled() -> bool:
@@ -216,6 +218,15 @@ def _min_grip_for_part(part_model: str) -> float:
 
 class EpisodeController:
     """Step-driven closed-loop controller for one episode."""
+
+    def _with_optimization(self, flag, operation, default):
+        try:
+            return operation()
+        except Exception as exc:
+            if not getattr(self, "_optimization_warning_logged", False):
+                self._optimization_warning_logged = True
+                LOG.warning("%s failed; using default planner path: %s", flag, exc)
+            return default
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
@@ -414,20 +425,23 @@ class EpisodeController:
         # Solve near HOME_Q so we cleanly reset to the standard elbow-up wrist-down branch when empty
         q_v = self.ik.solve(vantage_pos, vantage_rot, HOME_Q).q
         q_cur = self.q_target.copy()
-        fallback = None
-        if _fast_path_enabled():
-            q_v = _nearest_high_wrist_goal(q_v, q_cur)
-            if goal is not None and cur_p[2] >= HIGH_TRANSIT_Z and abs(float(q_v[5] - q_cur[5])) > math.pi / 2:
-                alt = q_v.copy()
-                alt[5] = wrap_angle(float(q_v[5] + math.pi))
+        def fast_vantage():
+            standard = _nearest_high_wrist_goal(q_v, q_cur)
+            if goal is not None and cur_p[2] >= HIGH_TRANSIT_Z and abs(float(standard[5] - q_cur[5])) > math.pi / 2:
+                alt = standard.copy()
+                alt[5] = wrap_angle(float(standard[5] + math.pi))
                 alt = _nearest_high_wrist_goal(alt, q_cur)
                 if (
-                    abs(float(alt[5] - q_cur[5])) < abs(float(q_v[5] - q_cur[5]))
+                    abs(float(alt[5] - q_cur[5])) < abs(float(standard[5] - q_cur[5]))
                     and safety_configuration_ok(alt)
                     and clearance_penalty(alt) == 0.0
                 ):
-                    fallback = q_v
-                    q_v = alt
+                    return alt, standard
+            return standard, None
+
+        fallback = None
+        if _fast_path_enabled():
+            q_v, fallback = self._with_optimization("RC_FAST_PATH", fast_vantage, (q_v, None))
         if q_cur[4] * q_v[4] < 0.0:
             q_mid = 0.5 * (q_cur + q_v)
             q_mid[1] = min(float(q_mid[1]), -1.55)
@@ -436,8 +450,12 @@ class EpisodeController:
         yield from self._move_joint(q_v, grip, settle=2, want_vision=False)
         yield self._emit_hold(grip, want_vision=True)
         if fallback is not None:
-            part = self._select(goal)
-            if part is None or part.confidence < 0.45 or part.raw_kind != goal.part_model:
+            def matches_target():
+                part = self._select(goal)
+                return (part is not None and getattr(part, "confidence", 0.0) >= 0.45
+                        and getattr(part, "raw_kind", None) == getattr(goal, "part_model", ""))
+
+            if not self._with_optimization("RC_FAST_PATH", matches_target, False):
                 yield from self._move_joint(fallback, grip, settle=2, want_vision=False)
                 yield self._emit_hold(grip, want_vision=True)
 
@@ -549,13 +567,18 @@ class EpisodeController:
         # 2. Move to hover above part (no need to run vision during transit before arrival)
         hover_pos = np.array([grasp_pos[0], grasp_pos[1], hover_z], dtype=np.float64)
         q_hover = self.ik.solve(hover_pos, grasp_rot, self.q_target).q
+        def fast_hover():
+            standard = _nearest_high_wrist_goal(q_hover, self.q_target)
+            yaw = meta.get("grasp_yaw")
+            if getattr(goal, "seat_id", None) == "tray" and meta.get("mode") != "leaning" and yaw is not None:
+                shorter = _shorter_tray_hover(self.ik, hover_pos, yaw, self.q_target, standard)
+                if shorter is not None:
+                    return shorter
+            return standard, None
+
         fast_hover_yaw = None
         if _fast_path_enabled():
-            q_hover = _nearest_high_wrist_goal(q_hover, self.q_target)
-            if goal.seat_id == "tray" and meta["mode"] != "leaning":
-                shorter = _shorter_tray_hover(self.ik, hover_pos, meta["grasp_yaw"], self.q_target, q_hover)
-                if shorter is not None:
-                    q_hover, fast_hover_yaw = shorter
+            q_hover, fast_hover_yaw = self._with_optimization("RC_FAST_PATH", fast_hover, (q_hover, None))
         hover_motion = self._move_joint(q_hover, g_open, settle=2, want_vision=False)
         if goal.seat_id == "bore_m16":
             hover_motion = self._bolt_transit_motion(hover_motion)
@@ -633,8 +656,12 @@ class EpisodeController:
                             spread_mm=round(spread * 1000.0, 1),
                         )
         seats, fyaw, _ = self._get_filtered_fixture()
-        ref_yaw = self._cur_ee_yaw() if fast_hover_yaw is None else fast_hover_yaw
-        grasp_pos, grasp_rot, g_open, hover_z, meta = compute_grasp_fn(part, seats, fyaw, ref_yaw)
+        grasp = None if fast_hover_yaw is None else self._with_optimization(
+            "RC_FAST_PATH", lambda: compute_grasp_fn(part, seats, fyaw, fast_hover_yaw), None,
+        )
+        if grasp is None:
+            grasp = compute_grasp_fn(part, seats, fyaw, self._cur_ee_yaw())
+        grasp_pos, grasp_rot, g_open, hover_z, meta = grasp
         if wrist_refine:
             hover_z = max(float(part.position[2]) + WRIST_HOVER_HEIGHT_M, float(grasp_pos[2]) + 0.08)
         grasp_pos = grasp_pos + r_off
@@ -871,9 +898,13 @@ class EpisodeController:
 
             place_rot = down_mat(place_yaw)
             above_tray = np.array([float(tray_xyz[0]), float(tray_xyz[1]), lift_z], dtype=np.float64)
-            carry_pos_step, carry_rot_step = _tray_carry_spacing(
-                fk_pose(self.q_target)[0][2], self.proprio["ee_pos"][2], lift_z,
-            )
+            carry_pos_step, carry_rot_step = 0.028, 0.18
+            if _fast_path_enabled():
+                carry_pos_step, carry_rot_step = self._with_optimization(
+                    "RC_FAST_PATH",
+                    lambda: _tray_carry_spacing(fk_pose(self.q_target)[0][2], self.proprio["ee_pos"][2], lift_z),
+                    (carry_pos_step, carry_rot_step),
+                )
             yield from self._move_cartesian(
                 above_tray, place_rot, 0.0, pos_speed=carry_pos_step, rot_speed=carry_rot_step, settle=2
             )
@@ -1164,8 +1195,13 @@ class EpisodeController:
             # z_site horizontal along +x_fixture (from tray toward block)
             approach_xy = np.array([math.cos(fyaw), math.sin(fyaw), 0.0], dtype=np.float64)
             rot_insert = site_rot_from_zx(approach_xy, np.array([0.0, 0.0, -1.0]))
-            if _precise_place_enabled() and meta["part"].pose_hint == "lying":
-                rot_insert = _level_lying_bolt_at_insertion(rot_insert, geom)
+            if _precise_place_enabled():
+                rot_insert = self._with_optimization(
+                    "RC_PRECISE_PLACE",
+                    lambda: _level_lying_bolt_at_insertion(rot_insert, geom)
+                    if getattr(meta.get("part"), "pose_hint", None) == "lying" else rot_insert,
+                    rot_insert,
+                )
             offset_s_to_b = rot_insert @ p_s_b
 
             # Keep lowest pad edge >= top_z + 2 mm

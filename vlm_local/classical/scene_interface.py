@@ -10,6 +10,7 @@ import importlib
 import importlib.util
 import math
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -576,6 +577,22 @@ def has_trusted_identity(part: PartEstimate, goal: GoalSpec) -> bool:
             and .83 <= identity <= 1.)
 
 
+def seat_size_validation_enabled() -> bool:
+    return os.environ.get("RC_VALIDATE_SEAT_SIZE", "1") == "1"
+
+
+def matches_seat_size(model: str, seat_id: str) -> bool:
+    if (not seat_size_validation_enabled() or not isinstance(seat_id, str)
+            or seat_id not in SEAT_LOCAL_GEOM or not isinstance(model, str) or seat_id == "tray"):
+        return True
+    match = re.fullmatch(r"(bolt|nut)_(m\d+)(?:x\d+)?", model.lower())
+    if match is None:
+        return True
+    kind, size = match.groups()
+    prefix = "bore" if kind == "bolt" else "hex"
+    return seat_id == f"{prefix}_{size}"
+
+
 def select_target_part(
     scene: SceneEstimate,
     goal: GoalSpec,
@@ -590,6 +607,8 @@ def select_target_part(
             return True
         role = (p.role or "").lower()
         rk = p.raw_kind.lower()
+        if not matches_seat_size(rk, goal.seat_id):
+            return True
         if goal.selector in ("smaller_bolt", "nearer_tray_bolt"):
             # Hard-reject explicitly classified decoys or wrong bolt sizes (e.g. M24 decoy left on table after M16 is seated)
             if role in ("large_bolt", "decoy", "decoy_bolt", "bolt_m24") and not has_trusted_identity(p, goal):

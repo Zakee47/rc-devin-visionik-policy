@@ -21,7 +21,7 @@ from .classical.kinematics import (PAD_TIP_BOLT_M30, PAD_TIP_CLOSED, PAD_TIP_NUT
 from .classical import v13_cell as V13
 from .classical.planner import EpisodeController, StepCommand, _min_grip_for_part
 from .classical.scene_interface import (FASTENER_GEOM, SEAT_LOCAL_GEOM, TRAY_FLOOR_Z, PartEstimate, is_part_in_seat,
-                                        select_target_part)
+                                        matches_seat_size, select_target_part)
 from .plan import PlannedGoal
 from .skills_v2 import PlacementV2Mixin
 
@@ -81,6 +81,7 @@ class VLMEpisodeController(PlacementV2Mixin, EpisodeController):
         best = None
         for floor in (min_confidence, 0.15):  # same relaxation as the original selector
             pool = [p for p in self.scene.parts if p.kind == goal.part_kind and p.confidence >= floor
+                    and matches_seat_size(p.raw_kind, goal.seat_id)
                     and not (ignore_seated and goal.seat_id and is_part_in_seat(p, goal.seat_id, self.scene))]
             same = [p for p in pool if p.raw_kind == goal.part_model]
             if goal.part_kind == "bolt" and same:
