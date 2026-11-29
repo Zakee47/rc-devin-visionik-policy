@@ -142,7 +142,7 @@ def typed_choice(row, source):
         return 1000 * median(values) if values else math.nan
 
     def coordinates(xy):
-        return 1000 * xy[1], 1000 * xy[0]
+        return -1000 * xy[1], 1000 * xy[0]
 
     try:
         program = compile_intent(source)

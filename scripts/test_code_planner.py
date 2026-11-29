@@ -144,6 +144,15 @@ class CodePlannerTest(unittest.TestCase):
         self.assertEqual(associate([0, 0.01], truth), "small")
         self.assertIsNone(associate([0, 0.05], truth))
 
+    def test_hidden_replay_maps_positive_cell_y_to_the_left(self):
+        row = {"instruction": "Pick a nut.", "tray": [0, 0], "candidates": {
+            "P1": {"kind": "nut", "xy": [0.7, -0.1], "extents_m": {}},
+            "P2": {"kind": "nut", "xy": [0.8, 0.1], "extents_m": {}},
+        }}
+        for direction, expected in (("min", "P2"), ("max", "P1")):
+            source = json.dumps({"kind": "nut", "field": "left_mm", "pick": direction, "support": "not_requested"})
+            self.assertEqual(typed_choice(row, source), (expected, "unspecified", None))
+
 
 if __name__ == "__main__":
     unittest.main()
