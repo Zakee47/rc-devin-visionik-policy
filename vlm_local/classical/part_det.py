@@ -366,14 +366,15 @@ def _table_circle(mask, bbox, cam, thickness):
     if np.any(depths <= 0):
         return None
     xy = (cam.pos + depths[:, None]*rays)[:, :2]
-    xy -= xy.mean(axis=0)
+    origin = xy.mean(axis=0)
+    xy -= origin
     coeff, _, rank, _ = np.linalg.lstsq(np.column_stack((2*xy, np.ones(len(xy)))),
                                          np.square(xy).sum(axis=1), rcond=None)
     if rank != 3:
         return None
     radii = np.linalg.norm(xy - coeff[:2], axis=1)
     od = 2*float(radii.mean())
-    return (od, float(radii.std())/(od/2)) if .015 <= od <= .085 else None
+    return (od, float(radii.std())/(od/2), origin + coeff[:2]) if .015 <= od <= .085 else None
 
 
 def _disc_blocked(mask, bbox, others, cam):
@@ -390,12 +391,14 @@ def _disc_blocked(mask, bbox, others, cam):
     return any(_disc_iou(adjacency, (x-1, y-1, r+1, t+1), d.mask, d.bbox) > 0 for d in others)
 
 
-def _washer_relabels(parts, dets_by_view, cams, blobs_per_view, wrist_evidence=None):
+def _washer_relabels(parts, dets_by_view, cams, blobs_per_view, wrist_evidence=None, *, refine=False):
     evidence = {}
     unresolved = {i for i, p in enumerate(parts) if p.get("shape") in ("nut", "washer")}
+    bolt_candidates = {i for i, p in enumerate(parts) if refine and p.get("shape") == "bolt"
+                       and "right" in p.get("views", ())}
     blocked_right = set()
     for view in ("right", "wrist", "left"):
-        eligible = unresolved if view == "right" else unresolved & blocked_right
+        eligible = unresolved | bolt_candidates if view == "right" else unresolved & blocked_right
         if not eligible or view not in cams:
             continue
         if view == "wrist" and wrist_evidence is not None:
@@ -416,7 +419,10 @@ def _washer_relabels(parts, dets_by_view, cams, blobs_per_view, wrist_evidence=N
         claims = {}
         for i in sorted(eligible):
             part = parts[i]
-            u, v, depth = (float(x[0]) for x in cam.project(np.asarray([part["position"]])))
+            pos = part["position"]
+            if i in bolt_candidates:
+                pos = [*pos[:2], .003]
+            u, v, depth = (float(x[0]) for x in cam.project(np.asarray([pos])))
             if depth <= .08:
                 continue
             blob = min(blobs, key=lambda b: math.hypot(b.centroid_uv[0]-u, b.centroid_uv[1]-v))
@@ -432,20 +438,36 @@ def _washer_relabels(parts, dets_by_view, cams, blobs_per_view, wrist_evidence=N
                 continue
             i, overlap = matched[0]
             d, disc = discs[idx]
-            if _disc_blocked(disc, d.bbox, (other for j, other in enumerate(dets) if j != idx), cam):
-                if view == "right":
-                    blocked_right.add(i)
+            nominal = _WASHER_OD[d.label]
+            thickness = {"washer_m12": .0025, "washer_m33": .005}.get(d.label, .003)
+            others = [other for j, other in enumerate(dets) if j != idx]
+            blocked = _disc_blocked(disc, d.bbox, others, cam)
+            if blocked and view == "right" and i in unresolved:
+                blocked_right.add(i)
+            if blocked and not (refine and view == "right" and parts[i]["kind"] == d.label):
                 continue
             fit = _table_circle(disc, d.bbox, cam, .005 if d.label == "washer_m33" else .003)
             if fit is None:
                 continue
-            od, residual = fit
+            od, residual, center = fit
             if residual > .24:
                 continue
-            consistency = abs(od / _WASHER_OD[d.label] - 1)
+            consistency = abs(od / nominal - 1)
+            strong = (refine and view == "right" and d.score >= .9 and residual <= .12
+                      and consistency <= .12 and .10 <= 1 - d.area / np.count_nonzero(disc) <= .45)
+            offset = float(np.linalg.norm(center - np.asarray(parts[i]["position"][:2])))
+            if blocked and not (strong and offset <= nominal / 2
+                                and not _disc_blocked(disc, d.bbox, (), cam)
+                                and all(_disc_iou(disc, d.bbox, other.mask, other.bbox) <= .03 for other in others)):
+                continue
+            if i in bolt_candidates and not (strong and overlap >= .5 and offset <= nominal / 2):
+                continue
+            if strong and (i in bolt_candidates or nominal / 2 < offset <= nominal):
+                parts[i].update(position=[*center.tolist(), thickness / 2], pose="lying",
+                                axis=[0., 0., 1.], yaw=0.)
             weight = overlap * d.score / (1 + 5*residual + 2*consistency)
             evidence[i] = view
-            unresolved.remove(i)
+            unresolved.discard(i)
             parts[i].update(kind=d.label, shape="washer", part_det_score=round(float(d.score), 4),
                             part_det_views=[view], washer_table_od_m=od, washer_od_view=view,
                             washer_od_support=weight)
@@ -462,13 +484,14 @@ def apply_part_detector(
     episode_id: Any = None,
     detector: PartDetEstimator | None = None,
     washer_size: bool = False,
+    washer_refine: bool = False,
     wrist_image: np.ndarray | None = None,
     ensure_wrist_blobs=None,
 ) -> dict[str, Any]:
     """Relabel existing classical detections using Mask R-CNN (identity & size only).
 
-    - Never adds or removes parts; never modifies `position`, `axis`, `yaw`, `pose`,
-      `fixture_*`, or `seats`.
+    - Never adds or removes parts, or changes fixture or seat geometry.
+    - Comparative washer refinement can also correct an associated washer pose.
     - Requires strict unambiguous mask containment (no distance fallback).
     - Rejects relabels contradicted by classical stereo 3D extent.
     """
@@ -497,7 +520,8 @@ def apply_part_detector(
         predictions = det.predict_views_cached({"wrist": wrist_image}, step=step, episode_id=episode_id)
         return predictions.get("wrist", ()), blobs_per_view.get("wrist", ())
 
-    washer_matches = (_washer_relabels(parts_out, dets_by_view, cams, blobs_per_view or {}, wrist_evidence)
+    washer_matches = (_washer_relabels(parts_out, dets_by_view, cams, blobs_per_view or {},
+                                       wrist_evidence, refine=washer_refine)
                       if washer_size else {})
 
     # Strict unambiguous mask containment per view:

@@ -3147,6 +3147,8 @@ def estimate_scene(
         def _run_part_det() -> dict[str, Any]:
             from .part_det import apply_part_detector
 
+            text = instruction.lower()
+            washer_size = washer_size_enabled(instruction)
             return apply_part_detector(
                 parts_out,
                 stereo_images,
@@ -3154,7 +3156,12 @@ def estimate_scene(
                 blobs_per_view,
                 step=obs.get("step"),
                 episode_id=obs.get("episode_id"),
-                washer_size=washer_size_enabled(instruction),
+                washer_size=washer_size,
+                washer_refine=washer_size and bool(re.search(
+                    r"\b(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))"
+                    r"(?:[ -]+washer\b| of (?:the )?(?:(?:both|two|three|\d+) )?washers\b)"
+                    r"|\bwasher (?:that is|which is|that's) (?:the )?"
+                    r"(?:small(?:er|est)?|large(?:r|st)?|bigg(?:er|est))\b", text)),
                 wrist_image=img_wrist,
                 ensure_wrist_blobs=_ensure_wrist_segmented,
             )
