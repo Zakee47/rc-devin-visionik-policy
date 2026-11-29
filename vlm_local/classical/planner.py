@@ -49,6 +49,7 @@ from .kinematics import (
     unwrap_near,
     wrap_angle,
 )
+from .real_arm_safe import RealArmSafety
 from .scene_interface import (
     FASTENER_GEOM,
     FIXTURE_BLOCK_TOP_Z,
@@ -394,6 +395,7 @@ class EpisodeController:
 
     def __init__(self, first_obs: dict[str, Any]) -> None:
         self.ik = BoundedDampedIK()
+        self.real_arm_safety = RealArmSafety() if os.environ.get("RC_REAL_ARM_SAFE", "1") == "1" else None
         self.goals: list[GoalSpec] = parse_task_goals(first_obs)
         self.tracker = TemporalSceneFilter(window=7)
 
@@ -438,6 +440,11 @@ class EpisodeController:
                             self._decoys.append(p)
         self.step_idx += 1
 
+        safety = self.real_arm_safety
+        if safety is not None and safety.should_retract(self):
+            dq, grip, self.want_vision = safety.retract(self, self.q_target)
+            return dq, grip
+        q_ref = self.q_target.copy() if safety is not None else None
         try:
             dq, grip, want_vis = next(self._gen)
         except StopIteration:
@@ -445,6 +452,8 @@ class EpisodeController:
             grip = 0.80
             want_vis = False
 
+        if safety is not None:
+            dq, grip, want_vis = safety.protect(self, q_ref, dq, grip, want_vis)
         self.want_vision = bool(want_vis)
         return dq, float(np.clip(grip, 0.0, 1.0))
 

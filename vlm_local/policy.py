@@ -32,6 +32,7 @@ from .classical.kinematics import (
     safety_plane_margins,
 )
 from .classical.planner import _with_optimization
+from .classical.real_arm_safe import limit_contact_target
 from .classical.scene_interface import normalize_scene
 from .controller import VLMEpisodeController
 from .plan import HardcodedPlanner, Plan, PlanContext, plan_washer_bolt, validate_and_ground, washer_bolt_relation
@@ -364,6 +365,14 @@ class VLMPolicy:
         phase = self._ctrl.motion_phase
         dq = tracking_limited_delta(q_ref, dq, q_measured, phase)
         max_speed = speed_limit_for_phase(phase)
+        safety = getattr(self._ctrl, "real_arm_safety", None)
+        if safety is not None:
+            max_speed = min(max_speed, 0.40)
+            if safety.seating:
+                limited, backed_off = limit_contact_target(q_ref, q_ref + dq, q_measured)
+                if backed_off:
+                    self._ctrl._log("real_arm_contact_backoff")
+                dq = limited - q_ref
         action = self._action(dq, grip, q_measured, max_speed, qvel=qvel, q_target=q_ref,
                               joint_servo=self._joint_servo, phase=phase, speed_guard_count=self._speed_guard_scaled,
                               with_optimization=getattr(self._ctrl, "_with_optimization", None))
