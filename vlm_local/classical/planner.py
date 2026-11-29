@@ -251,6 +251,7 @@ class EpisodeController:
         self.step_idx: int = 0
         self._decoys: list[PartEstimate] = []
         self.target_fix_activations: set[str] = set()
+        self.lean_face_activations: set[str] = set()
         self.motion_phase = "transit"
 
         self._gen: Iterator[StepCommand] = self._run_episode()
@@ -956,12 +957,16 @@ class EpisodeController:
 
     # ------------------------------------------------------------------ Skill 2: M16 bolt -> bore_m16
 
-    def _unlean_bolt(self, part: PartEstimate, fyaw: float) -> Iterator[StepCommand]:
-        """Grasp a leaning M16 bolt off the fixture -y face and lay it flat on clear table."""
+    def _unlean_bolt(
+        self, part: PartEstimate, fyaw: float, *, outward_xy: list[float] | None = None,
+    ) -> Iterator[StepCommand]:
+        """Grasp a bolt off the fixture face and lay it flat on clear table."""
         pos = part.position
         axis = part.axis.copy()
         # Ensure axis points down & away from fixture wall (toward head)
         w_out = np.array([math.sin(fyaw), -math.cos(fyaw), 0.0], dtype=np.float64)
+        if outward_xy is not None:
+            w_out = np.array([*outward_xy, 0.0], dtype=np.float64)
         if float(axis[2]) > 0.0:
             axis = -axis
         if float(np.linalg.norm(axis)) < 1e-6:
@@ -1145,7 +1150,12 @@ class EpisodeController:
 
             # 1. If leaning or standing, lay bolt flat on clear table first, then re-observe
             if part.pose_hint in ("leaning", "standing"):
-                if (yield from self._unlean_bolt(part, fyaw)) is False:
+                outward_xy = None
+                if part.pose_hint == "leaning" and os.environ.get("RC_TARGET_FIX", "1") == "1":
+                    outward_xy = part.extra.get("lean_face_normal")
+                if outward_xy is not None:
+                    self.lean_face_activations.add(goal.goal_id)
+                if (yield from self._unlean_bolt(part, fyaw, outward_xy=outward_xy)) is False:
                     continue
                 self.tracker.reset_part()
                 yield from self._observe_target(goal, grip=0.55, min_samples=1, max_wait=4)
