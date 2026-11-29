@@ -1,0 +1,386 @@
+{
+  "03a93486702667380feeb26d745c419dd458dc2779ed9adcebe1fe5288bb90a8": {
+    "seconds": 1.1626,
+    "source": "def plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")"
+  },
+  "0a801ce4e69369d8a58f20d46ecc8d790ac63abe522d0856091a6c5aef7ffc4f": {
+    "seconds": 0.8581,
+    "source": "def plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")"
+  },
+  "13b889a2ca7608e28d9bc593bb83e48d5a0d826b51418ae520f6db5730c61078": {
+    "seconds": 1.4185,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "1469d6dc651aee60b5632b30e63fc375b8041d84612dfc2b7e2508f1a5fdda8d": {
+    "seconds": 1.0239,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "15aceee7c3361485d22776c589ebc23bbebea28ac11633bb629e34ef7e979277": {
+    "seconds": 1.0078,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "1b724757080086de8af57d44823ae1815bacbe57f8868187a2b4569ae95b0f30": {
+    "seconds": 2.1715,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "1bfc43fdbd4cd122c7487c670936e560296210f06a60bfccaa5ec994f41a7797": {
+    "seconds": 0.8092,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "22684504241ed49d581a033b47499cc904054289d4d9fe3af99329a52eac5a60": {
+    "seconds": 0.8641,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "2bac852bd9d0ac4ad36c50897ec319d39014c42fcdffe3298b4f15ecbd20ad4a": {
+    "seconds": 0.8229,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "2c65eed5e7ae790e4bd67f6039ab8edff76aa3fdc4e4b3e612dfe44ad8ad4688": {
+    "seconds": 0.9696,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "2d60cd5d346cb597729ed7152e0bd75e47d14cfcc7180d218468cc8585cac303": {
+    "seconds": 0.749,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "2f003b3c9f9de7ea63dc84577ea7736b0c7db50c19275d1b884e80f2896649b3": {
+    "seconds": 1.2977,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "2f13a23baad6520473024f843721483b3a6b2e8e3519d99fe4b1d320935eabf8": {
+    "seconds": 0.9481,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "37af957c456d0e57814fb7d5ea47935935993e5988e3fb53d902c226a0d7c919": {
+    "seconds": 0.9937,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "38e66bca354dbd82e2a59d4446c7c71fc6030964218ae320007e683fd6095b4f": {
+    "seconds": 0.8443,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "447d239ac9c777e50fc018701ca723b408cf1b5b16f16955137a1155f4e5a0ee": {
+    "seconds": 0.8744,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "459b2ae9f02a256d7fea279c961c63a40ae094ebfdc6a69cf452ab6c51a7a41e": {
+    "seconds": 0.7861,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "485867150a96707d568fefcee2be1844092968802df9e69938a27b311eb77433": {
+    "seconds": 2.3507,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "49c7d8c35552c5b780153d973b041c2845f66d58076baef43b07b595460314b3": {
+    "seconds": 0.9583,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "4aa5d66e4d13e5ef3d66741edfc3c5ca2c017966579262969aee82e423aa2215": {
+    "seconds": 1.0663,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "4bd02ba1132ea020334f08d5aaeb6685e1eec6ef2b71d64369cf604f3fae3f34": {
+    "seconds": 1.8318,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "4d46d0e527d0f17905b960bfae9c09cc358795e7ee4ef5e3bf9fba9256fe9fff": {
+    "seconds": 0.8385,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "4ec02cd941cacd886f0441fbeaaebb6f39be2c46b649e511a9a2aa438dbefa92": {
+    "seconds": 0.8853,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "52e89b19ab8cdf69a1edbc7b416f549ba9b78305a56a73ad2667cfb1b3ad39c5": {
+    "seconds": 1.0106,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "54107a2c8bfa48cf400757000a7ea9bb7861af7f1cdfe9c19b772172ef844dae": {
+    "seconds": 1.0787,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "57050d4b9240e776cd03f398b01a46fd5678eeb67f990c7a4a275b5ed122ba05": {
+    "seconds": 0.9003,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "57fd0cc8cfdb1a51218b049831bf78426002f792e5f1f38a7ef6d6d252dd3e97": {
+    "seconds": 0.8363,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "59a6eb9b0e2ba7b07cdc8f9fedacbf3458d90a232830f1a7fb35a027a181406c": {
+    "seconds": 0.9816,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    middle_index = len(ranked) // 2\n    return select(at(ranked, middle_index), \"unspecified\")\n```"
+  },
+  "5b30ced3c7da810b880b2448f3b503b789cb401eb785dd692470dfa665a57842": {
+    "seconds": 1.2272,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "5d802c7b172178ade4ef5d3bfdc973c2aefecc137ab69fc6e0be2c98d0a1d0f9": {
+    "seconds": 1.4569,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "6096018298a74685c2ec15634409178587771c97ceee76c1249312ca05581fe5": {
+    "seconds": 0.8388,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "60f560c37881bd13435a868c8429bdc999054de5a10fbe75f4918287f7c4576d": {
+    "seconds": 1.0043,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "666d6c67fed0c18f9476eb0cb339f84de652fc0682722f3e3ca3ed69b72f70c3": {
+    "seconds": 1.0859,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "66fe5cbbcfab05179556596f6d1913caa48c793a1f37884d7e96a3d33d4a2aa0": {
+    "seconds": 1.0175,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "6de82d08514326ad1f593fe784e6a4840d9caf359ac5494224d264c7a8a28c2b": {
+    "seconds": 0.9489,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "6e3976521a7d91e064c3506b9c8e1e5beab1351176a72a4e9316ff5a563e5b1d": {
+    "seconds": 0.8758,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "6e65bc10c11b1508873626bbd2b65f51270b4743feefe13df7c92182db7b16f7": {
+    "seconds": 0.8598,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "6f7c5e3ae31adc621b0178fd4de2c9a221bd342ce7ee5140497cddfdace50ac3": {
+    "seconds": 0.9732,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "752a9bcee2368371cc236a8d1f414f67d035a8a68d0e05dadf2e40273e55fb7a": {
+    "seconds": 1.0849,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "79189a65b643c78c559665170af2757732277c6b6d92861533c8b82e3fec92eb": {
+    "seconds": 0.7949,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "7a8d9d779fb8d5ad3a2ec0f2f424192c70063b757cafd2443e71d7b0bfa7c286": {
+    "seconds": 0.9834,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "7b67dca308647643b5c980271b224918ddd3e6a62a423cdd847dd034fbddb629": {
+    "seconds": 0.9152,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "7b78be9a480abd25891155eef40c4f23f43135d250abc750813f0dbf10a23b0c": {
+    "seconds": 0.9349,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "7db074afc6346c71fda4d92dbc65d5ca58f180e20d64a3999cf14cb21d124584": {
+    "seconds": 0.9346,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "7febc6f0556f072c7b353f2d0f54315b5c40c59352276f782b104cca84c3a775": {
+    "seconds": 1.1915,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "822d99a6213678f3f798c82e405c08401ff401c9cd711b521df98e1a30e1970e": {
+    "seconds": 0.9162,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "8bcfd1eed0853da0de0dfeabb196ff5107eaca6df792b9142739fdcb06bc31aa": {
+    "seconds": 0.9902,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "8cf4c1d4c542e81ea06d91a1b5001576a69faa1130ae6ab4a02b51603406b184": {
+    "seconds": 0.971,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "8e70312d96e3ac034316cad40899c9f75bc18923f6ff7956d6abd8fc1e344cbc": {
+    "seconds": 0.882,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "935de444c8b3e46fccda5662584fb3493bee25bcfcd0fa8bad8ee907551289ce": {
+    "seconds": 1.1932,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "93b3570c9873b3a150ec54228e6b247cc384580934fa77487499277bb62b3fd8": {
+    "seconds": 0.9305,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "95ac5ae2f279cd6acd3be0c8b429e5b7e8d743f83066e72db40b4d22181597a6": {
+    "seconds": 0.9325,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "988da5e1cd9eca02af99a7266a4c4b8a79f736be0c9672a475d9a83be2c6e4fd": {
+    "seconds": 0.9498,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "989ef8ca0ef82cd691ed30331f28f9a82680ca45907ea8ba1907b0dee42ff4c3": {
+    "seconds": 1.017,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "998aea92b7df789fa4e823c486e2f603349fd8679e2123ed1a4129989d425c89": {
+    "seconds": 0.8284,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "a10bf370ed023f2648740a787bf54426cc238330635693c7fd5847b9be90f051": {
+    "seconds": 0.9636,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "a131dbb7a33c5ba6eed3d50ae1ed3e560db9748448fa4471fb113c2b0ebc338f": {
+    "seconds": 0.7709,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "a3dea0ebf8ced6f909b8fac00598237a7a0fa943100674ff42eda1ca3fa47eb5": {
+    "seconds": 0.8437,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "a412ad8e7c355836b226f5e27643c9cc82229e9d087b2cc87534c771c05d1743": {
+    "seconds": 0.9985,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "a6b4762a6691b4c98160d08b432e06f74cf21791e14fca8a4bf3e290c9e44efe": {
+    "seconds": 0.7658,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "aa99e917e0092a146332a7a3c99fc9dea3e0cd2f20171658431dcf6a3f6bce2d": {
+    "seconds": 0.7855,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "aa9f26f492999e46f018c42d93c095a7526ad7f6d7f38c20c3fb0d54c38d0354": {
+    "seconds": 0.9514,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    middle_index = len(ranked) // 2\n    return select(at(ranked, middle_index), \"unspecified\")\n```"
+  },
+  "aba63b650f03a582b20e9ccbf5eb9b804c0b2732387d9d223995567c72535920": {
+    "seconds": 0.7943,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "b0da83f3861135ee440171ad1fdcfbc389031cb9813e2cb5c64b0a2900d4e1d4": {
+    "seconds": 1.1002,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "b0f8cbba4e41a2b387355526fce465dd9b512fa2ce9f656cf1ec538ea276b2a9": {
+    "seconds": 1.3751,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "b7ff570df9dd6fd475839aabb84ea2682b733f0befc8c765da8f5114da6bf37a": {
+    "seconds": 0.9389,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "b832b7cede5fc7ace8f8fd574128fc84d2bdb352dbae2b6e9d82f5f2d6348ee9": {
+    "seconds": 0.9324,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "bc1066db8c72db368172804421845447fae8a63a288e75ff98772b4d2eedc0b6": {
+    "seconds": 0.8251,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "bc4ae9caf32a2f09e0fcf5faac4a079ef798fb91138864f5ec19c366ead9f40c": {
+    "seconds": 1.0248,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "bcfd30235891ddf0342e0fcbbdc7521e327ae8adc57dbbcbd7f0d0138665e7f1": {
+    "seconds": 0.7503,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "be03294570df2ce7f4ddc1f2db58b90d032fac1ee3bf28e93542ea4fa1975560": {
+    "seconds": 0.997,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    middle_index = len(ranked) // 2\n    return select(at(ranked, middle_index), \"unspecified\")\n```"
+  },
+  "c2eded0099681ea6c513692fa6a2ca809f72437f0ef5db64a2c9f9058f160724": {
+    "seconds": 0.9799,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "c304100ae42a64abfacc301298fe11358776ce17d1d57dfe3fd026d8a58026a8": {
+    "seconds": 0.8425,
+    "source": "def plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")"
+  },
+  "c83b1008119bbc6899bf7587bcaf826cccc3765dc0fb53fdfe5211fb31d08711": {
+    "seconds": 1.185,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "ce28af1f684f98c5a875998e0cbc36c0d55061df21cc0b3336984ed245b57761": {
+    "seconds": 0.8667,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "d0477a49d6e4b4f3e7f10dcfcff242d1539a0fe644e2d75eafbc076913fb744c": {
+    "seconds": 3.0115,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "d24da0ba17f88fe97b89d918f25e652abc2016ab8d11f73be9dee5e598975a83": {
+    "seconds": 1.1079,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "d3281be53911890951d1a8c64d0680451985d75a3f408fcbbc9532dea76171e9": {
+    "seconds": 0.8309,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "d4ef361aa95a82a55af7665387b4f03635062d15ffdabee5a7ae77edd6bee7ee": {
+    "seconds": 0.8134,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "d97fff80e41da712885e935f59f5ddaf29ac9a622039d032459d23d9e9795351": {
+    "seconds": 1.0866,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "ddcdc8f71fa5c3617a2f59a7a23d1991f6b5db3c9bbdd34f45d897f3c0049d32": {
+    "seconds": 0.9079,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "dde0898692a2fe01718fa87484eefc3ba3665718ecbdea1e8958b4f32805f466": {
+    "seconds": 0.8276,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "de632003c2573884d6c5367dac80c76fdda5f9ee9ca78c447fe335976ec39047": {
+    "seconds": 0.8849,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "df67830bae010885d690210d4a9f831a552b1bc274e91ac5fab39badae5612d0": {
+    "seconds": 1.0026,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "e3697717b3e99f6d96a5da12c9be65a5e613920ef52c5389311d0ac23e267170": {
+    "seconds": 0.9357,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_up\")\n```"
+  },
+  "e90854a99140d1075291a8e38cd01275488dd4054b2c3c54f2cb1a6399756022": {
+    "seconds": 0.8125,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "ea4269e3f99142b16af31ce03fe9bf8ecb51eceef9f939818a6c9f4596cbdda0": {
+    "seconds": 0.7903,
+    "source": "def plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_up\")"
+  },
+  "eaf98872b61922980c5eb92b7bf7fa2af620f98990ddc2f21f21778b6f519de7": {
+    "seconds": 0.7911,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", True)\n    return select(at(ranked, 1), \"unspecified\")\n```"
+  },
+  "ebd140d7651477f1f1cb1c1644ca3898b4fddc5306bdbbda6db970a9a9c2c08e": {
+    "seconds": 0.976,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  },
+  "ef1c4cfb6ed971f6aa45c0b3c8a57d4e348d3cfac140ba93ce6783882edfa652": {
+    "seconds": 0.8017,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "f056c6f2c9c8330239c1d6ecbc03a38949c5578180e3d367b2964fbd2cb72151": {
+    "seconds": 0.7974,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"washer\")\n    ranked = rank(candidates, \"diameter_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "f304d81a8a04552b6ddc7bacb39bcb9d6bace645b435922816b1c7b97f925ddf": {
+    "seconds": 0.9486,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"nut\")\n    ranked = rank(candidates, \"left_mm\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "f7191cb02000bc5d0d175beae5d0fecb6166a0dc6341b83880d32eddc19db2e7": {
+    "seconds": 0.8224,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "f7d69a56a21a9e6c71e784e747683dc1ad4782149421afd15f1393f95344dac6": {
+    "seconds": 1.3896,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"tray_distance\", False)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "f83c147da24dc759061d43f00d8970acf4ec1db82b73505b068614d7e1b719d2": {
+    "seconds": 0.8716,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", True)\n    return select(at(ranked, 0), \"unspecified\")\n```"
+  },
+  "ff47c026666b4fe47f57dcb9a00862c3b3831615762fe619d72339289d68a3dd": {
+    "seconds": 0.8852,
+    "source": "```python\ndef plan():\n    candidates = by_type(\"bolt\")\n    ranked = rank(candidates, \"length_mm\", False)\n    return select(at(ranked, 0), \"head_down\")\n```"
+  }
+}

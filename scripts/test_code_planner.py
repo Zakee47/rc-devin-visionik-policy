@@ -1,0 +1,84 @@
+import unittest
+
+from scripts.eval_code_planner import FAMILIES, SCENES, scene
+from vlm_local.code_planner import Goal, Part, ProgramError, compile_program, size_rule, with_fallback
+
+
+class CodePlannerTest(unittest.TestCase):
+    def setUp(self):
+        self.parts = (
+            Part("P6", "bolt", 70, 24, 50, 75),
+            Part("P9", "washer", 62, 62, 150, 150),
+            Part("P2", "bolt", 50, 16, 70, 100),
+            Part("P1", "washer", 36, 36, 150, 65),
+            Part("P7", "washer", 50, 50, 150, 105),
+        )
+
+    def test_size_rule_uses_measurements_and_conservative_shortcut(self):
+        smallest = size_rule("Put the smallest washer in the tray.", self.parts)
+        self.assertEqual(smallest.goal, Goal("P1"))
+        self.assertTrue(smallest.confident)
+        self.assertEqual(size_rule("longer bolt", self.parts).goal, Goal("P6"))
+        self.assertEqual(size_rule("shortest bolt", self.parts).goal, Goal("P2"))
+        self.assertFalse(size_rule("second largest washer", self.parts).confident)
+        self.assertFalse(size_rule("stand the shorter bolt on its head", self.parts).confident)
+        self.assertFalse(size_rule("shortest bolt", (*self.parts, Part("P8", "bolt", 50, 16, 90, 75))).confident)
+
+    def test_program_returns_ordinal_and_orientation_independent_of_order(self):
+        ordinal = compile_program(
+            '```python\ndef plan():\n    ranked = rank(by_type("washer"), "diameter_mm", True)\n'
+            '    return select(at(ranked, 1), "unspecified")\n```'
+        )
+        pose = compile_program(
+            'def plan():\n    return select(at(rank(by_type("bolt"), "length_mm", False), 0), "head_down")'
+        )
+        for parts in (self.parts, self.parts[::-1]):
+            self.assertEqual(ordinal(parts, (0, 0)), Goal("P7"))
+            self.assertEqual(pose(parts, (0, 0)), Goal("P2", "head_down"))
+
+    def test_tray_relation_uses_current_scene(self):
+        program = compile_program(
+            'def plan():\n    return select(at(rank(by_type("bolt"), "tray_distance", False), 0), "unspecified")'
+        )
+        self.assertEqual(program(self.parts, (50, 75)), Goal("P6"))
+        self.assertEqual(program(self.parts, (70, 100)), Goal("P2"))
+
+    def test_invalid_code_is_rejected(self):
+        for source in (
+            'import os\ndef plan():\n    return "P1"',
+            'def plan():\n    return object.__class__',
+            'def plan():\n    return by_type("bolt")[0]',
+            'def plan():\n    return rank([], "left_mm", True)',
+            'def plan():\n    return plan()',
+            'def plan(x):\n    return "P1"',
+            'def plan():\n    while True: pass\n    return "P1"',
+        ):
+            with self.subTest(source=source), self.assertRaises(ProgramError):
+                compile_program(source)
+
+    def test_invalid_goals_and_missing_candidates_fall_back(self):
+        baseline = size_rule("smallest washer", self.parts)
+        for source in (
+            'def plan():\n    return "P2"',
+            'def plan():\n    return select(at(by_type("nut"), 0), "unspecified")',
+            'def plan():\n    return select(at(by_type("washer"), 0), "head_down")',
+        ):
+            with self.subTest(source=source):
+                result = with_fallback(compile_program(source), self.parts, (0, 0), baseline)
+                self.assertEqual(result, (Goal("P1"), True))
+        self.assertEqual(with_fallback(None, self.parts, (0, 0), baseline), (Goal("P1"), True))
+
+    def test_scenes_vary_target_ids_and_include_matching_distractors(self):
+        for family in FAMILIES:
+            target_ids = set()
+            for seed in range(SCENES):
+                parts, _, expected = scene(family, seed)
+                candidate = next(part for part in parts if part.id == expected.part)
+                self.assertEqual(candidate.kind, family.kind)
+                self.assertEqual(sum(part.kind == family.kind for part in parts), family.count)
+                target_ids.add(expected.part)
+            self.assertGreater(len(target_ids), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
