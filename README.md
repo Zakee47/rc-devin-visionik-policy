@@ -2,7 +2,7 @@
 
 <p align="center"><b>Turn camera observations into one robot action at a time.</b></p>
 
-![The actual VisionIK self-test running locally in contract-only mode](docs/readme/overview.jpg)
+![VisionIK architecture illustration: observe the camera views, plan, and return a joint-delta action](docs/readme/overview.jpg)
 
 ## ▍The demo
 
