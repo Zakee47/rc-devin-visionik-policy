@@ -17,6 +17,14 @@ flowchart LR
     C --> D["Next observation"]
 ```
 
+## ▍MuJoCo rollouts
+
+| Tray · completed (seed 4) | Fixture · failed attempt (seed 0) |
+| --- | --- |
+| ![The scripted expert places a bolt in the tray](docs/assets/tray-demo.gif) | ![The scripted expert attempts to align a fastener with the fixture](docs/assets/fixture-demo.gif) |
+
+These clips show the factory’s offline scripted expert in simulation, not the submitted VisionIK policy. The fixture clip is an excerpt from a run that did not complete.
+
 ## ▍Weights and submission
 
 Use the public Hugging Face weights
