@@ -1,4 +1,23 @@
-# Reality Check VisionIK policy
+<h1 align="center">Reality Check · VisionIK Policy</h1>
+
+<p align="center"><b>Turn camera observations into one robot action at a time.</b></p>
+
+![The actual VisionIK self-test running locally in contract-only mode](docs/readme/overview.jpg)
+
+## ▍The demo
+
+![Terminal output from the VisionIK manifest, sample server, and HTTP checks](docs/readme/demo.gif)
+
+The GIF shows the key-free local contract self-test. It does not run model inference: `load()` and `act()` need the model snapshot mounted as weights.
+
+```mermaid
+flowchart LR
+    A["Current and goal camera views"] --> B["VisionIK policy"]
+    B --> C["One joint-delta action"]
+    C --> D["Next observation"]
+```
+
+## ▍Weights and submission
 
 Use the public Hugging Face weights
 [`Zakee47/rc-devin-visionik-policy`](https://huggingface.co/Zakee47/rc-devin-visionik-policy/tree/77d74903f7d2b6a7a31389994f19e97864a9bf1c)
